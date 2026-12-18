@@ -529,6 +529,12 @@ impl RemoteManager {
                             }
                         });
                     }
+                    Control::Pong { sent_us } => {
+                        on_control(Control::Pong { sent_us });
+                        on_control(Control::Route {
+                            relayed: link::is_relayed(&files_from),
+                        });
+                    }
                     message => on_control(message),
                 }
             }

@@ -49,6 +49,7 @@ enum Job {
     StartVideo { display: u32, config: EncoderConfig },
     Keyframe,
     Audio(bool),
+    Privacy(bool),
     Lock,
     Bitrate(u32),
     Input(Control),
@@ -75,7 +76,7 @@ fn worker(
     platform: Arc<dyn Platform>,
     jobs: sync_mpsc::Receiver<Job>,
     events: mpsc::UnboundedSender<VideoEvent>,
-    errors: mpsc::UnboundedSender<String>,
+    replies: mpsc::UnboundedSender<Control>,
     in_flight: Arc<AtomicU32>,
     skipped: Arc<AtomicU32>,
     connection: Connection,
@@ -83,6 +84,7 @@ fn worker(
     let mut video: Option<Box<dyn VideoStream>> = None;
     let mut input: Option<Box<dyn InputSink>> = None;
     let mut audio: Option<AudioStream> = None;
+    let mut privacy: Option<Box<dyn Send>> = None;
     for job in jobs {
         match job {
             Job::StartVideo { display, config } => {
@@ -110,20 +112,36 @@ fn worker(
                 match platform.start_video(display, config, gate, sink) {
                     Ok(stream) => video = Some(stream),
                     Err(error) => {
-                        let _ = errors.send(error);
+                        let _ = replies.send(Control::Error { message: error });
                     }
                 }
                 // Viewing still works without input permission.
                 match platform.input(display) {
                     Ok(sink) => input = Some(sink),
                     Err(error) => {
-                        let _ = errors.send(error);
+                        let _ = replies.send(Control::Error { message: error });
                     }
                 }
             }
+            Job::Privacy(on) => {
+                drop(privacy.take());
+                if on {
+                    match platform.privacy_screen() {
+                        Ok(screen) => privacy = Some(screen),
+                        Err(error) => {
+                            let _ = replies.send(Control::Error { message: error });
+                        }
+                    }
+                }
+                // What is, not what was asked: the controller must never
+                // believe the screen is dark when it is not.
+                let _ = replies.send(Control::Privacy {
+                    on: privacy.is_some(),
+                });
+            }
             Job::Lock => {
                 if let Err(error) = platform.lock() {
-                    let _ = errors.send(error);
+                    let _ = replies.send(Control::Error { message: error });
                 }
             }
             Job::Audio(on) => {
@@ -140,7 +158,7 @@ fn worker(
                     match platform.start_audio(sink) {
                         Ok(stream) => audio = Some(stream),
                         Err(error) => {
-                            let _ = errors.send(error);
+                            let _ = replies.send(Control::Error { message: error });
                         }
                     }
                 }
@@ -210,7 +228,7 @@ pub async fn run(
     let skipped = Arc::new(AtomicU32::new(0));
     let (jobs, job_rx) = sync_mpsc::channel();
     let (event_tx, mut events) = mpsc::unbounded_channel();
-    let (error_tx, mut errors) = mpsc::unbounded_channel();
+    let (reply_tx, mut replies) = mpsc::unbounded_channel();
     // Ends by itself once the session drops the receiver.
     let (cursor_tx, mut cursors) = mpsc::channel::<Cursor>(1);
     let pointer = platform.clone();
@@ -227,7 +245,7 @@ pub async fn run(
                 platform,
                 job_rx,
                 event_tx,
-                error_tx,
+                reply_tx,
                 worker_in_flight,
                 worker_skipped,
                 worker_connection,
@@ -298,6 +316,9 @@ pub async fn run(
                             inbox.set(Clip::Files(paths));
                         }
                     }
+                    Control::Privacy { on } => {
+                        let _ = jobs.send(Job::Privacy(on));
+                    }
                     Control::Lock => {
                         let _ = jobs.send(Job::Lock);
                     }
@@ -347,8 +368,8 @@ pub async fn run(
                     break Err(e);
                 }
             }
-            Some(message) = errors.recv() => {
-                if let Err(e) = write_message(&mut control_tx, &Control::Error { message }).await {
+            Some(message) = replies.recv() => {
+                if let Err(e) = write_message(&mut control_tx, &message).await {
                     break Err(e);
                 }
             }

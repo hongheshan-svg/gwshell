@@ -140,3 +140,6 @@
 .remote-files-error {
   margin: 8px;
 }
+.remote-toolbar button[aria-pressed='true'] {
+  background: rgb(128 128 128 / 28%);
+}

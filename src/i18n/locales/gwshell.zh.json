@@ -963,5 +963,12 @@
   "remote_game_mouse_failed": "当前系统不允许 GWShell 锁定指针",
   "remote_lock": "锁定对方电脑",
   "remote_files_upload_folder": "上传文件夹",
-  "remote_err_clipboard_files": "复制的文件超过 200 MB，请改用文件传输面板"
+  "remote_err_clipboard_files": "复制的文件超过 200 MB，请改用文件传输面板",
+  "remote_privacy": "隐私屏：让对方电脑的屏幕变黑",
+  "remote_err_privacy": "对方电脑不支持隐私屏，它的屏幕仍然可见",
+  "remote_direct": "直连",
+  "remote_direct_hint": "两台电脑直接相连",
+  "remote_relayed": "中转",
+  "remote_relayed_hint": "无法直连，加密后的数据经公共中转服务器传输，延迟会增加",
+  "remote_lock_confirm": "Windows 的登录界面不允许 GWShell 操作，锁定后很可能无法远程解锁，需要有人到那台电脑前输入密码。确定要锁定吗？"
 }

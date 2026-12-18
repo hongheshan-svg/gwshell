@@ -1,6 +1,7 @@
 # Runs the remote desktop host against a real desktop session. These machines
 # have no graphics card, so this covers capture, software encoding and input,
-# not hardware encoding or latency.
+# not hardware encoding or latency. For those it also builds an unsigned Windows
+# package to try on a real PC; nothing is released.
 name: Remote host test
 
 on:
@@ -38,7 +39,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libudev-dev \
-            libdbus-1-dev pkg-config xvfb
+            libdbus-1-dev pkg-config xvfb pulseaudio pulseaudio-utils
       - name: Stub frontend dist
         shell: bash
         run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
@@ -53,5 +54,35 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: src-tauri
         run: |
+          pulseaudio --start --exit-idle-time=-1 || true
           env -u WAYLAND_DISPLAY xvfb-run -a -s '-screen 0 1920x1080x24' \
             cargo test --lib live_host -- --ignored --nocapture --test-threads=1
+
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: remote-package-windows
+          cache-on-failure: true
+      - uses: ./.github/actions/setup-node-ci
+        with:
+          node-version: 22
+          verify-cmd: 'node_modules/.bin/tauri --version >/dev/null 2>&1'
+      - name: Build
+        shell: bash
+        run: |
+          echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/test-build.json"
+          npx tauri build --bundles nsis --config "$RUNNER_TEMP/test-build.json"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: gwshell-remote-test-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/GWShell.exe
+          if-no-files-found: error
+          retention-days: 7

@@ -118,6 +118,11 @@ pub enum Control {
     },
     /// Lock the host's screen.
     Lock,
+    /// Black out the host's own screen while the controller still sees it.
+    /// The host answers with the state it is really in.
+    Privacy {
+        on: bool,
+    },
     MouseButton {
         button: MouseButton,
         down: bool,
@@ -162,6 +167,11 @@ pub enum Control {
     },
     Ping {
         sent_us: u64,
+    },
+    /// Made by the controller for its own window; never read from the wire.
+    #[serde(skip_deserializing)]
+    Route {
+        relayed: bool,
     },
     Pong {
         sent_us: u64,
@@ -297,5 +307,14 @@ mod tests {
     fn bad_video_headers_are_errors() {
         assert!(VideoHeader::decode(&[1; 3]).is_err());
         assert!(VideoHeader::decode(&[9; VideoHeader::LEN]).is_err());
+    }
+
+    #[test]
+    fn a_host_cannot_claim_a_route() {
+        let json = serde_json::to_string(&Control::Route { relayed: false }).unwrap();
+        assert!(!matches!(
+            serde_json::from_str(&json),
+            Ok(Control::Route { .. })
+        ));
     }
 }

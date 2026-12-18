@@ -29,11 +29,15 @@ export interface RemoteState {
   notice: string | null;
   peerName: string;
   remoteMac: boolean;
+  remoteWindows: boolean;
   displays: RemoteDisplay[];
   prefs: VideoPrefs;
   stats: { fps: number; kbps: number; rttMs: number | null; codec: string };
   hasPicture: boolean;
   sound: boolean;
+  privacy: boolean;
+  /** Through a relay server, which is slower; null until known. */
+  relayed: boolean | null;
 }
 
 type HostEvent =
@@ -41,6 +45,8 @@ type HostEvent =
   | { t: 'error'; message: string }
   | { t: 'pong'; sent_us: number }
   | { t: 'cursor'; cursor: RemoteCursor }
+  | { t: 'privacy'; on: boolean }
+  | { t: 'route'; relayed: boolean }
   | { t: 'other' };
 
 /** Frames the decoder may hold before we jump ahead to a fresh keyframe. */
@@ -72,11 +78,14 @@ export class RemoteSession {
     notice: null,
     peerName: '',
     remoteMac: false,
+    remoteWindows: false,
     displays: [],
     prefs: DEFAULT_PREFS,
     stats: { fps: 0, kbps: 0, rttMs: null, codec: '' },
     hasPicture: false,
     sound: true,
+    privacy: false,
+    relayed: null,
   };
   readonly audio = new AudioPlayer();
 
@@ -123,7 +132,14 @@ export class RemoteSession {
     this.teardown();
     const generation = this.generation;
     const current = () => generation === this.generation;
-    this.update({ status: 'connecting', error: null, notice: null, hasPicture: false });
+    this.update({
+      status: 'connecting',
+      error: null,
+      notice: null,
+      hasPicture: false,
+      privacy: false,
+      relayed: null,
+    });
     if (typeof VideoDecoder === 'undefined') {
       this.update({ status: 'failed', error: 'no_decoder' });
       return;
@@ -177,6 +193,11 @@ export class RemoteSession {
     if (!on) this.audio.close();
   }
 
+  setPrivacy(on: boolean) {
+    // Shown as on only once the host says so.
+    this.send({ t: 'privacy', on });
+  }
+
   private startVideo() {
     const { displays, prefs, status } = this.state;
     if (status !== 'connected' || displays.length === 0) return;
@@ -222,10 +243,18 @@ export class RemoteSession {
 
   private handleEvent(event: HostEvent) {
     if (event.t === 'displays') {
-      this.update({ displays: event.displays, remoteMac: event.os === 'macos' });
+      this.update({
+        displays: event.displays,
+        remoteMac: event.os === 'macos',
+        remoteWindows: event.os === 'windows',
+      });
       this.startVideo();
     } else if (event.t === 'cursor') {
       this.canvas.style.cursor = cursorCss(event.cursor);
+    } else if (event.t === 'privacy') {
+      this.update({ privacy: event.on });
+    } else if (event.t === 'route') {
+      if (event.relayed !== this.state.relayed) this.update({ relayed: event.relayed });
     } else if (event.t === 'error') {
       this.update({ notice: event.message });
     } else if (event.t === 'pong') {

@@ -4,6 +4,7 @@ export type RemoteMessage =
   | { t: 'mouse_move'; x: number; y: number }
   | { t: 'mouse_delta'; dx: number; dy: number }
   | { t: 'lock' }
+  | { t: 'privacy'; on: boolean }
   | { t: 'mouse_button'; button: 'left' | 'middle' | 'right' | 'back' | 'forward'; down: boolean }
   | { t: 'scroll'; dx: number; dy: number }
   | { t: 'key'; code: string; down: boolean }

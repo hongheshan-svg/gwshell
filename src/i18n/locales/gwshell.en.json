@@ -963,5 +963,12 @@
   "remote_game_mouse_failed": "This system does not let GWShell capture the pointer",
   "remote_lock": "Lock that computer",
   "remote_files_upload_folder": "Upload a folder",
-  "remote_err_clipboard_files": "The copied files exceed 200 MB. Use the file panel instead."
+  "remote_err_clipboard_files": "The copied files exceed 200 MB. Use the file panel instead.",
+  "remote_privacy": "Privacy screen: black out that computer's own display",
+  "remote_err_privacy": "That computer has no privacy screen support. Its display is still visible.",
+  "remote_direct": "Direct",
+  "remote_direct_hint": "The two computers are connected directly",
+  "remote_relayed": "Relayed",
+  "remote_relayed_hint": "No direct connection was possible. Encrypted traffic passes through a public relay server, which adds delay.",
+  "remote_lock_confirm": "Windows hides its sign-in screen from GWShell, so you will probably not be able to unlock that computer remotely. Someone has to enter the password on site. Lock it?"
 }

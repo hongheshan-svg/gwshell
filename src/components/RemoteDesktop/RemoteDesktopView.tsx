@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  EyeOff,
   FolderOpen,
   Gamepad2,
   Lock,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { TabInfo } from '../../types';
 import type { TranslationKeys } from '../../i18n';
+import { useConfirm } from '../../hooks/useConfirm';
 import { useAppStore } from '../../stores/appStore';
 import { remoteSession } from '../../lib/remoteDesktop/session';
 import { RemoteFilePanel } from './RemoteFilePanel';
@@ -28,6 +30,7 @@ const ERROR_KEYS: Record<string, TranslationKeys> = {
   host_unverified: 'remote_err_host_unverified',
   password_required: 'remote_err_password_required',
   clipboard_files_too_large: 'remote_err_clipboard_files',
+  no_privacy_screen: 'remote_err_privacy',
   no_decoder: 'remote_err_no_decoder',
 };
 const ASK_PASSWORD = new Set(['wrong_password', 'password_required']);
@@ -64,6 +67,7 @@ export const RemoteDesktopView: React.FC<{
   const state = useSyncExternalStore(session.subscribe, session.snapshot);
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const confirm = useConfirm();
   const [password, setPassword] = useState('');
   const [fullscreen, setFullscreen] = useState(false);
   const [captureFailed, setCaptureFailed] = useState(false);
@@ -180,11 +184,27 @@ export const RemoteDesktopView: React.FC<{
     }
   };
 
+  const lock = async () => {
+    if (state.remoteWindows) {
+      // The dialog lives outside the element that is shown full screen.
+      if (document.fullscreenElement) await document.exitFullscreen();
+      const ok = await confirm({
+        title: t('remote_lock'),
+        message: t('remote_lock_confirm'),
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    session.send({ t: 'lock' });
+  };
+
   const errorText = (code: string) => (ERROR_KEYS[code] ? t(ERROR_KEYS[code]) : code);
   const { stats, prefs } = state;
   const quality = QUALITY.find((q) => q.maxEdge === prefs.maxEdge) ?? QUALITY[0];
   const combos = SPECIAL_KEYS.flatMap((k) => {
     const codes = state.remoteMac ? k.mac : k.other;
+    // Windows ignores this one when a program types it.
+    if (state.remoteWindows && k.label === 'Ctrl+Alt+Del') return [];
     return codes ? [{ label: k.label, codes }] : [];
   });
   const ended = state.status === 'failed' || state.status === 'closed';
@@ -247,6 +267,14 @@ export const RemoteDesktopView: React.FC<{
             <option key={k.label}>{k.label}</option>
           ))}
         </select>
+        {state.status === 'connected' && state.relayed !== null && (
+          <span
+            className="remote-stats"
+            title={t(state.relayed ? 'remote_relayed_hint' : 'remote_direct_hint')}
+          >
+            {t(state.relayed ? 'remote_relayed' : 'remote_direct')}
+          </span>
+        )}
         <span className="remote-stats">
           {state.status === 'connected' &&
             `${session.canvas.width}×${session.canvas.height} · ${stats.fps} FPS · ${(
@@ -276,7 +304,16 @@ export const RemoteDesktopView: React.FC<{
         <button
           type="button"
           disabled={state.status !== 'connected'}
-          onClick={() => session.send({ t: 'lock' })}
+          onClick={() => session.setPrivacy(!state.privacy)}
+          aria-pressed={state.privacy}
+          title={t('remote_privacy')}
+        >
+          <EyeOff size={14} />
+        </button>
+        <button
+          type="button"
+          disabled={state.status !== 'connected'}
+          onClick={() => void lock()}
           title={t('remote_lock')}
         >
           <Lock size={14} />

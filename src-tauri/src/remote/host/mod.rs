@@ -86,6 +86,10 @@ pub trait Platform: Send + Sync {
     fn cursor(&self) -> Option<Cursor> {
         None
     }
+    /// Black out the computer's own screens until the result is dropped.
+    fn privacy_screen(&self) -> Result<Box<dyn Send>, String> {
+        Err("no_privacy_screen".into())
+    }
     fn lock(&self) -> Result<(), String> {
         Err("this system cannot be locked remotely".into())
     }
@@ -251,6 +255,24 @@ mod live_host {
         println!("pointer: {seen:?}, cursor: {:?}", platform.cursor());
         assert!(seen[1].0 > seen[0].0 && seen[1].1 > seen[0].1);
         assert!(seen[2].0 < seen[1].0);
+
+        #[cfg(windows)]
+        {
+            let curtain = platform.privacy_screen().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            while rx.try_recv().is_ok() {}
+            video.request_keyframe();
+            // A black picture would compress to next to nothing.
+            let covered = loop {
+                let frame = next();
+                if frame.keyframe {
+                    break frame.data.len();
+                }
+            };
+            println!("keyframe behind the privacy screen: {covered} bytes");
+            assert!(covered > first.data.len() / 4);
+            drop(curtain);
+        }
 
         // Machines without a sound device are fine; just say so.
         let sound = platform.start_audio(Box::new(|_| {}));

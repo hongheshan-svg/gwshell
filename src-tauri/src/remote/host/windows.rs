@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::core::w;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -23,10 +25,16 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemServices::SS_BLACKRECT;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, IDC_APPSTARTING, IDC_CROSS, IDC_HAND,
-    IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    IDC_WAIT,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorInfo, GetMessageW, GetSystemMetrics,
+    LoadCursorW, PostThreadMessageW, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    ShowWindow, CURSORINFO, CURSOR_SHOWING, IDC_APPSTARTING, IDC_CROSS, IDC_HAND, IDC_HELP,
+    IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+    LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_STYLE, WM_QUIT, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_capture::dxgi_duplication_api::{DxgiDuplicationApi, DxgiDuplicationFormat, Error};
 use windows_capture::monitor::Monitor;
@@ -341,7 +349,92 @@ fn system_cursor() -> Option<Cursor> {
     }
 }
 
+/// A black window over every screen that captures leave out and clicks pass
+/// through. Windows ties a window to its thread, so it gets one.
+struct Curtain {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Curtain {
+    fn start() -> Result<Self, String> {
+        let (ready, started) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("remote-privacy".into())
+            .spawn(move || {
+                // SAFETY: the window is created, pumped and destroyed here.
+                unsafe {
+                    let window = match draw_curtain() {
+                        Ok(window) => window,
+                        Err(error) => {
+                            let _ = ready.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    let _ = ready.send(Ok(GetCurrentThreadId()));
+                    let mut message = MSG::default();
+                    while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                        DispatchMessageW(&message);
+                    }
+                    let _ = DestroyWindow(window);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let thread_id = started.recv().map_err(|e| e.to_string())??;
+        Ok(Self {
+            thread_id,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Curtain {
+    fn drop(&mut self) {
+        // SAFETY: the thread has a message queue, as it created a window.
+        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let (Ok(()), Some(thread)) = (posted, self.thread.take()) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// # Safety
+/// The calling thread must pump messages for the window afterwards.
+unsafe fn draw_curtain() -> windows::core::Result<HWND> {
+    unsafe {
+        // The built-in static control with this style paints itself black.
+        let window = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            None,
+            WS_POPUP | WINDOW_STYLE(SS_BLACKRECT.0),
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        // Excluded before it is shown: otherwise the controller goes dark too,
+        // as on Windows versions before 10 2004, which refuse this.
+        let hidden = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA)
+            .and_then(|()| SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE));
+        if let Err(error) = hidden {
+            let _ = DestroyWindow(window);
+            return Err(error);
+        }
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        Ok(window)
+    }
+}
+
 impl Platform for WindowsPlatform {
+    fn privacy_screen(&self) -> Result<Box<dyn Send>, String> {
+        Ok(Box::new(Curtain::start()?))
+    }
+
     fn cursor(&self) -> Option<Cursor> {
         system_cursor()
     }

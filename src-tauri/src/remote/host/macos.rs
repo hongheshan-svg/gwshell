@@ -105,7 +105,37 @@ fn system_cursor() -> Option<Cursor> {
     })
 }
 
+/// Turns every display's output black. Captures are taken before that step, and
+/// macOS undoes it by itself should the app crash.
+struct Blackout;
+
+impl Blackout {
+    fn start() -> Result<Self, String> {
+        let blackout = Self;
+        for display in displays()? {
+            // Minimum, maximum and gamma for each colour.
+            let error = objc2_core_graphics::CGSetDisplayTransferByFormula(
+                display.id, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+            );
+            if error != objc2_core_graphics::CGError::Success {
+                return Err("the screen could not be blacked out".into());
+            }
+        }
+        Ok(blackout)
+    }
+}
+
+impl Drop for Blackout {
+    fn drop(&mut self) {
+        objc2_core_graphics::CGDisplayRestoreColorSyncSettings();
+    }
+}
+
 impl Platform for MacPlatform {
+    fn privacy_screen(&self) -> Result<Box<dyn Send>, String> {
+        Ok(Box::new(Blackout::start()?))
+    }
+
     fn cursor(&self) -> Option<Cursor> {
         system_cursor()
     }

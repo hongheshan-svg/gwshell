@@ -199,6 +199,14 @@ async fn reject(tx: &mut SendStream, reason: RejectReason) -> LinkError {
 }
 
 /// Send one encoded frame on a stream of its own.
+/// Whether traffic currently takes a relay server instead of going directly.
+pub fn is_relayed(connection: &Connection) -> bool {
+    connection
+        .paths()
+        .iter()
+        .any(|path| path.is_selected() && path.is_relay())
+}
+
 pub async fn send_frame(
     connection: &Connection,
     header: &VideoHeader,
@@ -397,6 +405,73 @@ pub mod tests {
             println!(
                 "{fps} fps, {len} bytes: median {} us, 99% {} us",
                 times[150], times[297]
+            );
+        }
+    }
+
+    /// Run by hand: what the public relays cost when no direct path exists.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "uses the public relays"]
+    async fn relayed_delivery_time() {
+        use crate::remote::protocol::Codec;
+        use std::time::Instant;
+        let relay_only = || Endpoint::builder(presets::N0).clear_ip_transports();
+        let host = relay_only()
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        host.online().await;
+        let controller = relay_only().bind().await.unwrap();
+        let address = host.addr();
+        let (outgoing, incoming) = tokio::join!(controller.connect(address, ALPN), async {
+            host.accept().await.unwrap().await
+        });
+        let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
+        assert!(is_relayed(&outgoing));
+        for path in &outgoing.paths() {
+            println!(
+                "relay {:?}, round trip {:?}",
+                path.remote_addr(),
+                path.rtt()
+            );
+        }
+        // 5 and 20 Mbit/s at 30 pictures a second, three seconds each.
+        for len in [21_000usize, 83_000] {
+            let base = Instant::now();
+            let connection = incoming.clone();
+            tokio::spawn(async move {
+                let mut beat = tokio::time::interval(Duration::from_millis(33));
+                for sequence in 0..90 {
+                    beat.tick().await;
+                    let header = VideoHeader {
+                        codec: Codec::Hevc,
+                        keyframe: false,
+                        sequence,
+                        capture_us: base.elapsed().as_micros() as u64,
+                        width: 1920,
+                        height: 1080,
+                    };
+                    send_frame(&connection, &header, &vec![7; len])
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut times = Vec::new();
+            for _ in 0..90 {
+                let next = receive_frame(&outgoing);
+                let Ok(frame) = tokio::time::timeout(Duration::from_secs(20), next).await else {
+                    break;
+                };
+                let sent = VideoHeader::decode(&frame.unwrap()).unwrap().capture_us;
+                times.push((base.elapsed().as_micros() as u64 - sent) / 1000);
+            }
+            let count = times.len();
+            times.sort();
+            println!(
+                "{len} bytes: {count}/90 arrived, median {} ms, 90% {} ms",
+                times[count / 2],
+                times[count * 9 / 10]
             );
         }
     }
