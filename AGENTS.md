@@ -60,13 +60,13 @@ The `Database::migrate_to_v001_baseline` helper in `database.rs` handles the one
 
 ## Architecture notes (not obvious from filenames)
 
-- **IPC contract**: frontend `invoke(name)` ↔ backend `#[tauri::command] fn name` registered in `lib.rs` `generate_handler!`. Backend pushes events: `pty-data-{id}`, `ssh-data-{id}`, `serial-data-{id}`, `*-exit-{id}`, `sftp-progress-{id}`, `server-metrics-{id}`.
+- **IPC contract**: frontend `invoke(name)` ↔ backend `#[tauri::command] fn name` registered in `lib.rs` `generate_handler!`. Backend pushes events: `pty-data-{id}`, `ssh-data-{id}`, `serial-data-{id}`, `*-exit-{id}`, `sftp-progress-{id}`, `server-metrics-{id}`, `remote-event-{id}`, `remote-exit-{id}`.
 - **`components/Terminal/TerminalView.tsx`**: xterm instances live in module-level maps outside React so they survive re-renders and split changes. Invariant: only one listener set per tab id — call `cleanupTabListeners()` before re-attaching, or you get duplicate listeners.
 - **Split-pane**: `splitCount` ∈ {1,2,4,6,8} (1×1, 2×1, 2×2, 2×3, 2×4). Pure slot helpers in `src/lib/splitLayout.ts` (`buildSplitPanes`/`clearSlot`/`fillFirstEmpty`). Split state is session-only, not persisted.
-- **Session types**: `ssh | localshell | docker | serial`. SFTP is a side panel on an SSH tab, not a session type. Terminal tabs are reorderable via `@dnd-kit`; the asset-list home tab is pinned first.
+- **Session types**: `ssh | localshell | docker | serial | remotedesktop`. SFTP is a side panel on an SSH tab, not a session type. Terminal tabs are reorderable via `@dnd-kit`; the asset-list home tab is pinned first.
 - **State**: `stores/appStore.ts` (sessions, tabs, split, modals, theme, locale) and `stores/settingsStore.ts` (preferences, persisted via `save_app_settings`/`load_app_settings`). Many store mutations fire backend `invoke()` side effects (e.g. `addSession` writes SQLite).
 - **i18n**: `i18n/locales/gwshell.{en,zh}.json`, namespace `gwshell`. Both locale files must stay key-for-key identical — add/remove keys in both at once. Every user-facing string goes through i18next.
-- **Backend layout** (`src-tauri/src/`): `lib.rs` (entry point, command handlers, tray, quake dropdown window, global shortcuts), `ssh/` (russh-based: connect/auth/transport/session/sftp/forward/exec/known_hosts), `pty.rs` (local shells via portable_pty), `serial.rs`, `docker.rs`, `metrics.rs` (server panel poller), `database.rs` (rusqlite, stored in `%LOCALAPPDATA%/gwshell/`), `crypto.rs`/`vault.rs` (keyring-encrypted secrets + Argon2id app lock), `agent/` (AI runtime: provider/policy/redaction/tools — newer module).
+- **Backend layout** (`src-tauri/src/`): `lib.rs` (entry point, command handlers, tray, quake dropdown window, global shortcuts), `ssh/` (russh-based: connect/auth/transport/session/sftp/forward/exec/known_hosts), `pty.rs` (local shells via portable_pty), `serial.rs`, `docker.rs`, `remote/` (remote desktop, both controller and controlled host), `metrics.rs` (server panel poller), `database.rs` (rusqlite, stored in `%LOCALAPPDATA%/gwshell/`), `crypto.rs`/`vault.rs` (keyring-encrypted secrets + Argon2id app lock), `agent/` (AI runtime: provider/policy/redaction/tools — newer module).
 
 ## Style
 
@@ -82,4 +82,4 @@ The `Database::migrate_to_v001_baseline` helper in `database.rs` handles the one
 
 - Never commit real SSH credentials, private keys, tokens, or local SQLite DB files.
 - Tauri capabilities live in `src-tauri/capabilities/default.json` (scoped to the `main` window). Keep IPC permissions narrow; review changes here carefully.
-- Secrets are encrypted at rest via an OS-keyring master key (`crypto.rs`/`vault.rs`). Asset exports never include passwords.
+- Secrets are encrypted at rest via an OS-keyring master key (`crypto.rs`/`vault.rs`). Asset JSON/CSV exports never include passwords; the opt-in full backup (`commands/full_backup.rs`) does, sealed with a key built into this public repo, so treat it as plaintext-equivalent.

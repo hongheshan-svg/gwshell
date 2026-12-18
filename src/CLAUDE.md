@@ -10,3 +10,7 @@ Tabs not currently in a grid slot stay mounted but hidden so their xterm instanc
 ## i18n Rule
 
 Every user-facing string goes through i18next. `gwshell.en.json` and `gwshell.zh.json` must stay key-for-key identical — add/remove keys in both files together.
+
+## Remote Desktop
+
+Live sessions are kept outside React in `lib/remoteDesktop/session.ts`, and each owns its canvas, so layout changes never reconnect. `destroyTerminal` closes them. While an element with `data-remote-input` has focus, app shortcuts are off (`keymap/dispatch.ts`): every key belongs to the other machine.
