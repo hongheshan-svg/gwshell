@@ -24,7 +24,8 @@ import type { TabInfo } from '../../types';
 import { AiMessageList } from './AiMessageList';
 
 function protoForTab(type: TabInfo['type']): ProtocolIconType {
-  if (type === 'docker' || type === 'serial' || type === 'localshell') return type;
+  if (type === 'docker' || type === 'serial' || type === 'localshell' || type === 'remotedesktop')
+    return type;
   return 'ssh';
 }
 

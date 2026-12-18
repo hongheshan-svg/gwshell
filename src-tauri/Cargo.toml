@@ -57,6 +57,63 @@ time = { version = "0.3", default-features = false }
 jiff = "1"
 # HMAC-SHA1 for RFC 6238 TOTP generation. Already in the tree via russh/rustls.
 ring = "0.17"
+# Remote desktop: QUIC transport with NAT traversal and relay fallback, and a
+# PAKE so the access password never crosses the wire.
+iroh = "1.7"
+spake2 = "0.4"
+# x11rb backend: the default one links libxdo, a system library.
+enigo = { version = "0.6", default-features = false, features = ["x11rb"] }
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+png = "0.18"
+
+# Screen capture and hardware encoding for the controlled host. Same objc2
+# generation Tauri already pulls in.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSBitmapImageRep", "NSCursor", "NSImage", "NSImageRep", "NSPasteboard", "objc2-core-foundation"] }
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-core-media = "0.3.2"
+objc2-core-video = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-screen-capture-kit = "0.3.2"
+objc2-video-toolbox = "0.3.2"
+
+# Software H.264 where no hardware encoder is wired up yet.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+openh264 = "0.9"
+openh264-sys2 = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_System_Shutdown",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-capture = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+x11rb = { version = "0.14", features = ["randr", "shm", "xfixes"] }
+
+# Lets the shared software pipeline be tested on macOS too.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+openh264 = "0.9"
+openh264-sys2 = "0.9"
 
 [dev-dependencies]
 tempfile = "3"

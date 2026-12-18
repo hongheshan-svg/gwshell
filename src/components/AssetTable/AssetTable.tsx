@@ -171,6 +171,9 @@ export const AssetTable: React.FC = () => {
     filterChips.push({ id: 'localshell', label: t('newasset_localshell') });
   }
   if (availableTypes.has('docker')) filterChips.push({ id: 'docker', label: t('newasset_docker') });
+  if (availableTypes.has('remotedesktop')) {
+    filterChips.push({ id: 'remotedesktop', label: t('newasset_remotedesktop') });
+  }
   if (availableTypes.has('serial')) filterChips.push({ id: 'serial', label: t('newasset_serial') });
 
   const clearAllFilters = () => {

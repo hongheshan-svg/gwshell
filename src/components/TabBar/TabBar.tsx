@@ -23,7 +23,8 @@ import { ProtocolIcon, type ProtocolIconType } from '../Icons/BrandIcons';
 import type { TabInfo } from '../../types';
 
 function tabProtoType(type: TabInfo['type']): ProtocolIconType {
-  if (type === 'docker' || type === 'serial' || type === 'localshell') return type;
+  if (type === 'docker' || type === 'serial' || type === 'localshell' || type === 'remotedesktop')
+    return type;
   return 'ssh';
 }
 

@@ -6,6 +6,7 @@ mod docker;
 mod history;
 mod metrics;
 mod pty;
+mod remote;
 mod serial;
 mod session;
 mod ssh;
@@ -51,6 +52,7 @@ pub fn run() {
         sessions: Mutex::new(initial_sessions),
         db,
         metrics: metrics::MetricsManager::new(),
+        remote: Arc::default(),
     });
 
     tauri::Builder::default()
@@ -108,6 +110,18 @@ pub fn run() {
             commands::metrics::detect_remote_os,
             commands::metrics::probe_remote_env,
             commands::metrics::ping_host,
+            commands::remote::remote_host_status,
+            commands::remote::remote_host_configure,
+            commands::remote::remote_host_disconnect,
+            commands::remote::remote_host_request_permissions,
+            commands::remote::remote_connect,
+            commands::remote::remote_send,
+            commands::remote::remote_disconnect,
+            commands::remote::remote_file_list,
+            commands::remote::remote_file_upload,
+            commands::remote::remote_file_download,
+            commands::remote::remote_file_cancel,
+            commands::remote::remote_dir_download,
             commands::serial::serial_open,
             commands::serial::write_to_serial,
             commands::serial::close_serial,
@@ -234,6 +248,16 @@ pub fn run() {
                     std::process::exit(0);
                 }
             });
+
+            {
+                let (state, handle) = (
+                    app.state::<Arc<AppState>>().inner().clone(),
+                    app.handle().clone(),
+                );
+                tauri::async_runtime::spawn(async move {
+                    state.remote.resume_host(&state, &handle).await;
+                });
+            }
 
             // ---- Quake dropdown console: register global hotkey (opt-in) ----
             {

@@ -166,6 +166,12 @@ export const HostDashCard: React.FC<Props> = ({
           label: t('newasset_serial'),
           cls: 'proto--serial',
         };
+      case 'remotedesktop':
+        return {
+          icon: <ProtocolIcon type="remotedesktop" size={20} />,
+          label: t('newasset_remotedesktop'),
+          cls: 'proto--local',
+        };
       case 'localshell':
         return {
           icon: <ProtocolIcon type="localshell" size={20} />,

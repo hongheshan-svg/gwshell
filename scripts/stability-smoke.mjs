@@ -145,6 +145,9 @@ const ALLOWED_EVENT_NAMES = [
   'ssh-exit',
   'serial-data',
   'serial-exit',
+  // remote desktop: display list, errors and pongs (clipboard stays in Rust)
+  'remote-event',
+  'remote-exit',
   // sftp transfer progress
   'sftp-progress',
   // remote server metrics polling

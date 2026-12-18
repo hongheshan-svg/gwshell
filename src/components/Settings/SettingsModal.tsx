@@ -8,6 +8,7 @@ import {
   Sparkles,
   ShieldCheck,
   Database,
+  MonitorUp,
   type LucideIcon,
 } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
@@ -23,6 +24,7 @@ import { AiSettingsSection } from './AiSettingsSection';
 import { ShortcutEditor } from './ShortcutEditor';
 import { VaultSection } from './VaultSection';
 import { HotkeyRecorder } from './HotkeyRecorder';
+import { RemoteHostSection } from './RemoteHostSection';
 import { StorageSection } from './StorageSection';
 import {
   NumInput,
@@ -70,6 +72,7 @@ const navCategories: {
     items: [{ id: 'shortcut-basic', labelKey: 'settings_shortcut_basic', icon: Keyboard }],
   },
   { items: [{ id: 'agent-ai', labelKey: 'agent_ai_title', icon: Sparkles }] },
+  { items: [{ id: 'remote-host', labelKey: 'settings_remote_host', icon: MonitorUp }] },
   { items: [{ id: 'vault', labelKey: 'vault_section', icon: ShieldCheck }] },
   { items: [{ id: 'storage', labelKey: 'settings_storage', icon: Database }] },
 ];
@@ -442,6 +445,7 @@ export const SettingsModal: React.FC = () => {
 
             {activeNav === 'agent-ai' && <AiSettingsSection />}
             {activeNav === 'vault' && <VaultSection open={showSettings && activeNav === 'vault'} />}
+            {activeNav === 'remote-host' && <RemoteHostSection />}
             {activeNav === 'storage' && <StorageSection />}
           </div>
         </div>

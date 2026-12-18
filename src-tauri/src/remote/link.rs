@@ -1,0 +1,403 @@
+//! Connection setup: opening an authenticated link over iroh.
+
+use super::auth::{AttemptLimiter, Exchange};
+use super::protocol::{
+    read_message, write_message, Handshake, RejectReason, VideoHeader, ALPN, MAX_HANDSHAKE_LEN,
+    MAX_VIDEO_LEN,
+};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::{Endpoint, EndpointAddr};
+use std::future::Future;
+use std::time::Duration;
+use tokio::time::timeout;
+
+const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// An authenticated connection plus its control stream.
+pub struct Link {
+    pub connection: Connection,
+    pub control_tx: SendStream,
+    pub control_rx: RecvStream,
+    pub peer_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkError {
+    Rejected(RejectReason),
+    /// The host accepted us without proving it knows the password.
+    HostUnverified,
+    Failed(String),
+}
+
+impl From<String> for LinkError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+async fn bounded<T>(
+    limit: Duration,
+    what: &str,
+    work: impl Future<Output = Result<T, LinkError>>,
+) -> Result<T, LinkError> {
+    timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(LinkError::Failed(format!("{what} timed out"))))
+}
+
+/// Controller side: dial the host and authenticate.
+pub async fn connect(
+    endpoint: &Endpoint,
+    host: EndpointAddr,
+    password: &str,
+    device_name: &str,
+) -> Result<Link, LinkError> {
+    let connection = bounded(DIAL_TIMEOUT, "connecting", async {
+        endpoint
+            .connect(host, ALPN)
+            .await
+            .map_err(|e| LinkError::Failed(e.to_string()))
+    })
+    .await?;
+    let result = bounded(
+        HANDSHAKE_TIMEOUT,
+        "authentication",
+        authenticate_to_host(endpoint, connection.clone(), password, device_name),
+    )
+    .await;
+    if result.is_err() {
+        connection.close(1u32.into(), b"authentication failed");
+    }
+    result
+}
+
+async fn authenticate_to_host(
+    endpoint: &Endpoint,
+    connection: Connection,
+    password: &str,
+    device_name: &str,
+) -> Result<Link, LinkError> {
+    let (mut tx, mut rx) = connection
+        .open_bi()
+        .await
+        .map_err(|e| LinkError::Failed(e.to_string()))?;
+    let exchange = Exchange::controller(
+        password,
+        endpoint.id().as_bytes(),
+        connection.remote_id().as_bytes(),
+    );
+    let hello = Handshake::Hello {
+        device_name: device_name.to_string(),
+        pake: exchange.message().to_vec(),
+    };
+    write_message(&mut tx, &hello).await?;
+
+    let confirmation = match read_message(&mut rx, MAX_HANDSHAKE_LEN).await? {
+        Handshake::Challenge { pake } => exchange.finish(&pake)?,
+        Handshake::Rejected { reason } => return Err(LinkError::Rejected(reason)),
+        _ => return Err(LinkError::Failed("unexpected handshake message".into())),
+    };
+    let tag = confirmation.controller_tag();
+    write_message(&mut tx, &Handshake::Proof { tag }).await?;
+
+    match read_message(&mut rx, MAX_HANDSHAKE_LEN).await? {
+        Handshake::Accepted { tag, device_name } if confirmation.verify_host(&tag) => Ok(Link {
+            connection,
+            control_tx: tx,
+            control_rx: rx,
+            peer_name: device_name,
+        }),
+        Handshake::Accepted { .. } => Err(LinkError::HostUnverified),
+        Handshake::Rejected { reason } => Err(LinkError::Rejected(reason)),
+        _ => Err(LinkError::Failed("unexpected handshake message".into())),
+    }
+}
+
+/// Host side: authenticate a controller on a fresh connection.
+pub async fn accept(
+    endpoint: &Endpoint,
+    connection: Connection,
+    password: &str,
+    device_name: &str,
+    limiter: &AttemptLimiter,
+) -> Result<Link, LinkError> {
+    let result = bounded(
+        HANDSHAKE_TIMEOUT,
+        "authentication",
+        authenticate_controller(endpoint, connection.clone(), password, device_name, limiter),
+    )
+    .await;
+    if result.is_err() {
+        // Closing at once would discard the rejection still in flight.
+        tokio::spawn(async move {
+            let _ = timeout(Duration::from_secs(2), connection.closed()).await;
+            connection.close(1u32.into(), b"authentication failed");
+        });
+    }
+    result
+}
+
+async fn authenticate_controller(
+    endpoint: &Endpoint,
+    connection: Connection,
+    password: &str,
+    device_name: &str,
+    limiter: &AttemptLimiter,
+) -> Result<Link, LinkError> {
+    let peer = connection.remote_id();
+    let (mut tx, mut rx) = connection
+        .accept_bi()
+        .await
+        .map_err(|e| LinkError::Failed(e.to_string()))?;
+    let Handshake::Hello {
+        device_name: peer_name,
+        pake,
+    } = read_message(&mut rx, MAX_HANDSHAKE_LEN).await?
+    else {
+        return Err(LinkError::Failed("expected hello".into()));
+    };
+    // An empty password would let anyone in.
+    if password.is_empty() {
+        return Err(reject(&mut tx, RejectReason::Declined).await);
+    }
+    if !limiter.begin(peer.as_bytes()) {
+        return Err(reject(&mut tx, RejectReason::TooManyAttempts).await);
+    }
+
+    let exchange = Exchange::host(password, peer.as_bytes(), endpoint.id().as_bytes());
+    let challenge = Handshake::Challenge {
+        pake: exchange.message().to_vec(),
+    };
+    let confirmation = exchange.finish(&pake)?;
+    write_message(&mut tx, &challenge).await?;
+
+    let Handshake::Proof { tag } = read_message(&mut rx, MAX_HANDSHAKE_LEN).await? else {
+        return Err(LinkError::Failed("expected proof".into()));
+    };
+    if !confirmation.verify_controller(&tag) {
+        return Err(reject(&mut tx, RejectReason::WrongPassword).await);
+    }
+    limiter.succeeded(peer.as_bytes());
+    let accepted = Handshake::Accepted {
+        tag: confirmation.host_tag(),
+        device_name: device_name.to_string(),
+    };
+    write_message(&mut tx, &accepted).await?;
+    Ok(Link {
+        connection,
+        control_tx: tx,
+        control_rx: rx,
+        peer_name,
+    })
+}
+
+async fn reject(tx: &mut SendStream, reason: RejectReason) -> LinkError {
+    let _ = write_message(tx, &Handshake::Rejected { reason }).await;
+    let _ = tx.finish();
+    LinkError::Rejected(reason)
+}
+
+/// Send one encoded frame on a stream of its own.
+pub async fn send_frame(
+    connection: &Connection,
+    header: &VideoHeader,
+    payload: &[u8],
+) -> Result<(), String> {
+    let mut stream = connection.open_uni().await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(&header.encode())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.write_all(payload).await.map_err(|e| e.to_string())?;
+    stream.finish().map_err(|e| e.to_string())
+}
+
+/// Receive the next frame, header included, exactly as the WebView expects it.
+pub async fn receive_frame(connection: &Connection) -> Result<Vec<u8>, String> {
+    let mut stream = connection.accept_uni().await.map_err(|e| e.to_string())?;
+    let frame = stream
+        .read_to_end(VideoHeader::LEN + MAX_VIDEO_LEN)
+        .await
+        .map_err(|e| e.to_string())?;
+    VideoHeader::decode(&frame)?;
+    Ok(frame)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::protocol::{Codec, Control, MAX_CONTROL_LEN};
+    use super::*;
+    use iroh::endpoint::presets;
+    use iroh::{RelayMode, TransportAddr};
+    use std::sync::Arc;
+
+    /// Offline endpoint: no relay, no address lookup, so tests stay local.
+    async fn local_endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    fn loopback_addr(endpoint: &Endpoint) -> EndpointAddr {
+        let port = endpoint
+            .bound_sockets()
+            .iter()
+            .find(|a| a.is_ipv4())
+            .unwrap()
+            .port();
+        EndpointAddr::from_parts(
+            endpoint.id(),
+            [TransportAddr::Ip(([127, 0, 0, 1], port).into())],
+        )
+    }
+
+    /// Dropping an endpoint kills its connections, so the results keep both.
+    struct Pair {
+        controller: Result<Link, LinkError>,
+        host: Result<Link, LinkError>,
+        _endpoints: [Endpoint; 2],
+    }
+
+    async fn pair(
+        controller_pw: &str,
+        host_pw: &'static str,
+        limiter: Arc<AttemptLimiter>,
+    ) -> Pair {
+        let host = local_endpoint().await;
+        let controller = local_endpoint().await;
+        let addr = loopback_addr(&host);
+        let (connected, accepted) = tokio::join!(
+            connect(&controller, addr, controller_pw, "controller"),
+            async {
+                let connection = host.accept().await.unwrap().await.unwrap();
+                accept(&host, connection, host_pw, "host", &limiter).await
+            }
+        );
+        Pair {
+            controller: connected,
+            host: accepted,
+            _endpoints: [controller, host],
+        }
+    }
+
+    /// Controller link, host link, and the endpoints that keep them alive.
+    pub async fn connected_pair() -> (Link, Link, [Endpoint; 2]) {
+        let pair = pair("pw", "pw", Default::default()).await;
+        (
+            pair.controller.unwrap(),
+            pair.host.unwrap(),
+            pair._endpoints,
+        )
+    }
+
+    #[tokio::test]
+    async fn authenticated_link_carries_control_and_video() {
+        let pair = pair("pw", "pw", Default::default()).await;
+        let (mut controller, mut host) = (pair.controller.unwrap(), pair.host.unwrap());
+        assert_eq!(controller.peer_name, "host");
+        assert_eq!(host.peer_name, "controller");
+
+        write_message(&mut controller.control_tx, &Control::RequestKeyframe)
+            .await
+            .unwrap();
+        let got: Control = read_message(&mut host.control_rx, MAX_CONTROL_LEN)
+            .await
+            .unwrap();
+        assert_eq!(got, Control::RequestKeyframe);
+
+        let header = VideoHeader {
+            codec: Codec::H264,
+            keyframe: true,
+            sequence: 1,
+            capture_us: 2,
+            width: 64,
+            height: 48,
+        };
+        let payload = vec![7u8; 300_000];
+        let (sent, frame) = tokio::join!(
+            send_frame(&host.connection, &header, &payload),
+            receive_frame(&controller.connection)
+        );
+        sent.unwrap();
+        let frame = frame.unwrap();
+        assert_eq!(VideoHeader::decode(&frame).unwrap(), header);
+        assert_eq!(&frame[VideoHeader::LEN..], &payload[..]);
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_reported_to_both_sides() {
+        let pair = pair("guess", "pw", Default::default()).await;
+        let expected = LinkError::Rejected(RejectReason::WrongPassword);
+        assert_eq!(pair.controller.err(), Some(expected.clone()));
+        assert_eq!(pair.host.err(), Some(expected));
+    }
+
+    #[tokio::test]
+    async fn empty_host_password_never_admits_anyone() {
+        let pair = pair("", "", Default::default()).await;
+        assert_eq!(
+            pair.controller.err(),
+            Some(LinkError::Rejected(RejectReason::Declined))
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_limiter_rejects_even_the_right_password() {
+        let limiter = Arc::new(AttemptLimiter::default());
+        for i in 0..=u8::MAX {
+            limiter.begin(&[i; 32]);
+        }
+        let pair = pair("pw", "pw", limiter).await;
+        assert_eq!(
+            pair.controller.err(),
+            Some(LinkError::Rejected(RejectReason::TooManyAttempts))
+        );
+    }
+
+    /// Run by hand, in release mode, to see what the transport itself costs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "prints timings"]
+    async fn frame_delivery_time() {
+        use crate::remote::protocol::Codec;
+        use std::time::Instant;
+        let (controller, host, _endpoints) = connected_pair().await;
+        // 40 and 150 Mbit/s at 60 and 144 pictures a second.
+        for (fps, len) in [(60u32, 83_000usize), (144, 35_000), (144, 130_000)] {
+            let base = Instant::now();
+            let connection = host.connection.clone();
+            let sender = tokio::spawn(async move {
+                let mut beat = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(fps)));
+                for sequence in 0..300 {
+                    beat.tick().await;
+                    let header = VideoHeader {
+                        codec: Codec::Hevc,
+                        keyframe: false,
+                        sequence,
+                        capture_us: base.elapsed().as_micros() as u64,
+                        width: 3840,
+                        height: 2160,
+                    };
+                    send_frame(&connection, &header, &vec![7; len])
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut times = Vec::new();
+            for _ in 0..300 {
+                let frame = receive_frame(&controller.connection).await.unwrap();
+                let sent = VideoHeader::decode(&frame).unwrap().capture_us;
+                times.push(base.elapsed().as_micros() as u64 - sent);
+            }
+            sender.await.unwrap();
+            times.sort();
+            println!(
+                "{fps} fps, {len} bytes: median {} us, 99% {} us",
+                times[150], times[297]
+            );
+        }
+    }
+}

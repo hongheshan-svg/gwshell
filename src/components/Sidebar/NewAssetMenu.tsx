@@ -19,6 +19,7 @@ const remoteItems: {
   labelKey: TranslationKeys;
   disabled?: boolean;
 }[] = [
+  { id: 'remotedesktop', icon: 'remotedesktop', labelKey: 'newasset_remotedesktop' },
   { id: 'ssh-tunnel', icon: 'tunnel', labelKey: 'newasset_ssh_tunnel' },
   { id: 'serial', icon: 'serial', labelKey: 'newasset_serial' },
 ];

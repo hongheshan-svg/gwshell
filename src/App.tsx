@@ -48,6 +48,9 @@ const LocalTerminalModal = lazy(() =>
 const SerialPortModal = lazy(() =>
   import('./components/Modals/SerialPortModal').then((m) => ({ default: m.SerialPortModal })),
 );
+const RemoteDesktopModal = lazy(() =>
+  import('./components/Modals/RemoteDesktopModal').then((m) => ({ default: m.RemoteDesktopModal })),
+);
 const SettingsModal = lazy(() =>
   import('./components/Settings/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
@@ -87,6 +90,7 @@ function App() {
     showDockerModal,
     showLocalTerminalModal,
     showSerialModal,
+    showRemoteModal,
     showSettings,
     showAppMenu,
     showCommandPalette,
@@ -110,6 +114,7 @@ function App() {
       showDockerModal: s.showDockerModal,
       showLocalTerminalModal: s.showLocalTerminalModal,
       showSerialModal: s.showSerialModal,
+      showRemoteModal: s.showRemoteModal,
       showSettings: s.showSettings,
       showAppMenu: s.showAppMenu,
       showCommandPalette: s.showCommandPalette,
@@ -225,6 +230,7 @@ function App() {
           {showDockerModal && <DockerModal />}
           {showLocalTerminalModal && <LocalTerminalModal />}
           {showSerialModal && <SerialPortModal />}
+          {showRemoteModal && <RemoteDesktopModal />}
           {showSettings && <SettingsModal />}
           {showAppMenu && <AppMenu />}
           {showCommandPalette && <CommandPalette />}

@@ -1,0 +1,57 @@
+# Runs the remote desktop host against a real desktop session. These machines
+# have no graphics card, so this covers capture, software encoding and input,
+# not hardware encoding or latency.
+name: Remote host test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/remote-desktop]
+    paths: ['.github/workflows/remote-host-test.yml']
+
+concurrency:
+  group: remote-host-test
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: remote-host-${{ matrix.os }}
+          cache-on-failure: true
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libudev-dev \
+            libdbus-1-dev pkg-config xvfb
+      - name: Stub frontend dist
+        shell: bash
+        run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
+      - name: Live test (Windows)
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: |
+          cargo test --lib live_host -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --lib windows_encoder -- --ignored --nocapture
+      - name: Live test (Linux)
+        if: runner.os == 'Linux'
+        working-directory: src-tauri
+        run: |
+          env -u WAYLAND_DISPLAY xvfb-run -a -s '-screen 0 1920x1080x24' \
+            cargo test --lib live_host -- --ignored --nocapture --test-threads=1
