@@ -9,7 +9,7 @@ use super::{
 use crate::remote::awake::Awake;
 use crate::remote::bulk::{self, Rights, Slots};
 use crate::remote::clipboard::{Clip, ClipboardSync};
-use crate::remote::link::{self, send_frame, Link};
+use crate::remote::link::{self, room, send_frame, Link};
 use crate::remote::protocol::{
     read_message, write_message, Codec, Control, Cursor, Display, PowerAction, Secret, StrokePart,
     VideoHeader, MAX_CONTROL_LEN, MAX_VIEWS,
@@ -20,7 +20,7 @@ use iroh::endpoint::{Connection, ConnectionError};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc as sync_mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 const MAX_IN_FLIGHT: u32 = 2;
 const MIN_BITRATE_KBPS: u32 = 500;
 const MAX_BITRATE_KBPS: u32 = 150_000;
+/// How long after a loss more are expected.
+const LOSSY_FOR: Duration = Duration::from_secs(15);
 const ADAPT_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Back off fast when pictures were skipped, recover slowly when none were.
@@ -58,7 +60,27 @@ fn fit(display: &Display, max_edge: u32) -> (u32, u32) {
 #[derive(Default)]
 struct Flow {
     in_flight: AtomicU32,
+    /// Bytes the other side has not confirmed, and how many may be.
+    unconfirmed: AtomicU64,
+    room: AtomicU64,
+    /// The same in frames.
+    travelling: AtomicU32,
     skipped: AtomicU32,
+}
+
+impl Flow {
+    /// Whether another picture would go out at once. What has to wait on this
+    /// side is old by the time it is sent.
+    fn is_open(&self) -> bool {
+        let waiting = self.unconfirmed.load(Ordering::Acquire);
+        self.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT
+            && (
+                // One may always be on its way: a fast line has little room,
+                // but is soon done.
+                self.travelling.load(Ordering::Acquire) <= 1
+                    || waiting < self.room.load(Ordering::Acquire)
+            )
+    }
 }
 
 /// What a capture produced, with the settings it was started with.
@@ -155,6 +177,7 @@ fn worker(
     replies: mpsc::UnboundedSender<Control>,
     notes: Option<Notes>,
     connection: Connection,
+    sound_twice: Arc<AtomicBool>,
 ) {
     let mut videos: HashMap<u8, Box<dyn VideoStream>> = HashMap::new();
     let mut inputs: HashMap<u8, Box<dyn InputSink>> = HashMap::new();
@@ -185,7 +208,7 @@ fn worker(
                 let beat = Duration::from_secs_f64(1.0 / f64::from(config.fps.max(1)));
                 let counted = Mutex::new(None::<Instant>);
                 let gate = Arc::new(move || {
-                    let open = gated.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT;
+                    let open = gated.is_open();
                     if !open {
                         // One picture may ask many times, but is missed once.
                         let mut counted = counted.lock();
@@ -310,9 +333,16 @@ fn worker(
                 drop(audio.take());
                 if on {
                     let connection = connection.clone();
-                    let mut packets = Packetizer::default();
+                    let mut packets = match Packetizer::new() {
+                        Ok(packets) => packets,
+                        Err(message) => {
+                            let _ = replies.send(Control::Error { message });
+                            continue;
+                        }
+                    };
+                    let twice = sound_twice.clone();
                     let sink = Box::new(move |samples: &[i16]| {
-                        packets.push(samples, |packet| {
+                        packets.push(samples, twice.load(Ordering::Relaxed), |packet| {
                             // Late sound is worthless: lost packets stay lost.
                             let _ = connection.send_datagram(packet.into());
                         });
@@ -424,11 +454,20 @@ impl View {
         let connection = connection.clone();
         tokio::spawn(async move {
             while let Some((header, data, flow)) = queue.recv().await {
+                let len = data.len() as u64;
+                flow.unconfirmed.fetch_add(len, Ordering::AcqRel);
+                flow.travelling.fetch_add(1, Ordering::AcqRel);
+                flow.room.store(room(&connection), Ordering::Release);
                 let result = send_frame(&connection, &header, &data).await;
                 flow.in_flight.fetch_sub(1, Ordering::AcqRel);
-                if result.is_err() {
-                    break;
-                }
+                let Ok(arrived) = result else { break };
+                let connection = connection.clone();
+                tokio::spawn(async move {
+                    arrived.await;
+                    flow.unconfirmed.fetch_sub(len, Ordering::AcqRel);
+                    flow.travelling.fetch_sub(1, Ordering::AcqRel);
+                    flow.room.store(room(&connection), Ordering::Release);
+                });
             }
         });
         Self {
@@ -570,6 +609,8 @@ pub async fn run(
         .spawn(move || watch_modes(&*screen, &shown, &changes))
         .map_err(|e| e.to_string())?;
     let worker_connection = connection.clone();
+    let sound_twice = Arc::new(AtomicBool::new(false));
+    let twice = sound_twice.clone();
     std::thread::Builder::new()
         .name("remote-host".into())
         .spawn(move || {
@@ -580,6 +621,7 @@ pub async fn run(
                 reply_tx,
                 notes,
                 worker_connection,
+                twice,
             )
         })
         .map_err(|e| e.to_string())?;
@@ -605,6 +647,7 @@ pub async fn run(
     let mut active = Instant::now();
     let mut left_idle = false;
     let mut loss = LossMeter::default();
+    let mut last_loss = None::<Instant>;
 
     let mut views: HashMap<u8, View> = HashMap::new();
     let mut adapt = tokio::time::interval(ADAPT_INTERVAL);
@@ -838,6 +881,11 @@ pub async fn run(
                         let _ = jobs.send(Job::Bitrate(*id, next));
                     }
                 }
+                if loss.told >= 5 {
+                    last_loss = Some(Instant::now());
+                }
+                let lossy = last_loss.is_some_and(|at| at.elapsed() < LOSSY_FOR);
+                sound_twice.store(lossy, Ordering::Relaxed);
             }
             _ = connection.closed() => break Ok(()),
         }
@@ -958,6 +1006,165 @@ mod tests {
             self.locked.store(true, Ordering::Release);
             Ok(())
         }
+    }
+
+    /// Makes pictures as large as the bitrate allows, 60 times a second.
+    struct Movie;
+    struct MovieVideo(Arc<AtomicU32>);
+    impl Drop for MovieVideo {
+        fn drop(&mut self) {
+            self.0.store(0, Ordering::Release);
+        }
+    }
+    impl VideoStream for MovieVideo {
+        fn request_keyframe(&mut self) {}
+        fn set_bitrate(&mut self, kbps: u32) {
+            self.0.store(kbps, Ordering::Release);
+        }
+    }
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    fn clock_us() -> u64 {
+        EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+    impl Platform for Movie {
+        fn size(&self, display: u32) -> Option<Size> {
+            FakePlatform::default().size(display)
+        }
+        fn supports_hevc(&self) -> bool {
+            true
+        }
+        fn displays(&self) -> Result<Vec<Display>, String> {
+            FakePlatform::default().displays()
+        }
+        fn start_video(
+            &self,
+            _display: u32,
+            config: EncoderConfig,
+            gate: super::super::Gate,
+            sink: super::super::VideoSink,
+        ) -> Result<Box<dyn VideoStream>, String> {
+            let rate = Arc::new(AtomicU32::new(config.bitrate_kbps));
+            let wanted = rate.clone();
+            let desktop = std::env::var_os("DESKTOP").is_some();
+            std::thread::spawn(move || loop {
+                // On a desktop there is mostly nothing new, then a lot.
+                std::thread::sleep(Duration::from_micros(if desktop {
+                    290_000
+                } else {
+                    16_667
+                }));
+                let kbps = wanted.load(Ordering::Acquire);
+                if kbps == 0 {
+                    break;
+                }
+                if gate() {
+                    sink(VideoEvent::Frame(EncodedFrame {
+                        codec: Codec::Hevc,
+                        data: vec![
+                            0;
+                            if desktop {
+                                40_000
+                            } else {
+                                kbps as usize * 1000 / 8 / 60
+                            }
+                        ],
+                        keyframe: false,
+                        capture_us: clock_us(),
+                    }));
+                }
+            });
+            Ok(Box::new(MovieVideo(rate)))
+        }
+        fn input(&self, display: u32) -> Result<Box<dyn InputSink>, String> {
+            FakePlatform::default().input(display)
+        }
+        fn area(&self, display: u32) -> Result<DisplayArea, String> {
+            FakePlatform::default().area(display)
+        }
+        fn start_audio(&self, mut sink: super::super::AudioSink) -> Result<AudioStream, String> {
+            std::thread::spawn(move || {
+                for piece in 0..2000u64 {
+                    let due = Duration::from_millis(piece * 5);
+                    std::thread::sleep(due.saturating_sub(Duration::from_micros(clock_us())));
+                    sink(&std::array::from_fn::<i16, 480, _>(|i| {
+                        (i % 96) as i16 * 100
+                    }));
+                }
+            });
+            Ok(Box::new(()))
+        }
+    }
+
+    /// Run by hand, with `tc qdisc replace dev lo root netem …` for a poor line.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measures for some seconds"]
+    async fn pictures_over_this_line() {
+        let (mut controller, host, _endpoints) = connected_pair().await;
+        tokio::spawn(run(
+            host,
+            Arc::new(Movie),
+            None,
+            Rights::default(),
+            Desk::default(),
+        ));
+        let start = Control::StartVideo {
+            view: 0,
+            display: 7,
+            max_fps: 60,
+            max_bitrate_kbps: std::env::var("KBPS").map_or(20_000, |v| v.parse().unwrap()),
+            max_edge: 0,
+            hevc: true,
+        };
+        write_message(&mut controller.control_tx, &start)
+            .await
+            .unwrap();
+        write_message(&mut controller.control_tx, &Control::SetAudio { on: true })
+            .await
+            .unwrap();
+        let sound = controller.connection.clone();
+        let sound = tokio::spawn(async move {
+            let mut heard = std::collections::BTreeMap::new();
+            while let Ok(Ok(packet)) =
+                tokio::time::timeout(Duration::from_secs(2), sound.read_datagram()).await
+            {
+                // Its number tells when it was made.
+                let made = u64::from(packet[2]) * 1280 + u64::from(packet[3]) * 5;
+                let late = (clock_us() / 1000).saturating_sub(made);
+                heard.entry(packet[..4].to_vec()).or_insert(late);
+            }
+            let mut late: Vec<u64> = heard.into_values().collect();
+            late.sort_unstable();
+            let at = |percent: usize| late.get(late.len() * percent / 100).copied();
+            format!(
+                "sound: {} of 2000, {:?}, 95% {:?}",
+                late.len(),
+                at(50),
+                at(95)
+            )
+        });
+        let (began, mut seen) = (Instant::now(), Vec::new());
+        while began.elapsed() < Duration::from_secs(10) {
+            let next = receive_frame(&controller.connection);
+            let Ok(frame) = tokio::time::timeout(Duration::from_secs(1), next).await else {
+                continue;
+            };
+            let frame = frame.unwrap();
+            let sent = VideoHeader::decode(&frame).unwrap().capture_us;
+            seen.push(((clock_us() - sent) / 1000, frame.len()));
+        }
+        let bytes: usize = seen.iter().map(|(_, len)| len).sum();
+        let mut late: Vec<u64> = seen.iter().map(|(late, _)| *late).collect();
+        late.sort_unstable();
+        let at = |percent: usize| late.get(late.len() * percent / 100).copied();
+        println!(
+            "{} a second, {} kbit/s, delay in ms: median {:?}, 95% {:?}, worst {:?}; {}",
+            seen.len() / 10,
+            bytes * 8 / 10_000,
+            at(50),
+            at(95),
+            late.last(),
+            sound.await.unwrap()
+        );
     }
 
     #[tokio::test]

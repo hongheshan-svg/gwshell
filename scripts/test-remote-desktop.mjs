@@ -109,10 +109,39 @@ assert.equal(
 );
 assert.equal(cursorCss({ image: { png_base64: '") evil', x: 0, y: 0 } }), 'default');
 
-const { scheduleAt, splitChannels } = loadTs('src/lib/remoteDesktop/audio.ts');
-assert.equal(scheduleAt(10, 0), 10.04, 'restarts with a small lead after a gap');
-assert.equal(scheduleAt(10, 10.06), 10.06, 'queues back to back');
-assert.equal(scheduleAt(10, 10.3), null, 'drops sound that lags too far');
+const { Pacer, shorten, splitChannels } = loadTs('src/lib/remoteDesktop/audio.ts');
+/** Plays 10 ms pieces that arrive `delay(i)` seconds late; returns what came of it. */
+const hear = (pieces, delay, pacer = new Pacer()) => {
+  let end = 0;
+  let gaps = 0;
+  let spare = 0;
+  for (let i = 0; i < pieces; i++) {
+    const now = 1 + i * 0.01 + delay(i);
+    const turn = pacer.next(now, 0.01, 0);
+    if (!turn) continue;
+    if (i > 0 && turn.at > end + 1e-9) gaps += 1;
+    assert.ok(turn.at >= end - 1e-9, 'pieces never overlap');
+    end = turn.at + (turn.short ? 0.005 : 0.01);
+    spare = end - now;
+  }
+  return { gaps, spare, lead: pacer.lead };
+};
+const even = hear(1000, () => 0);
+assert.equal(even.gaps, 0);
+assert.ok(even.spare < 0.035, 'an even stream is hardly held back');
+const burst = hear(1000, (i) => (i < 20 ? 0.2 - i * 0.01 : 0));
+assert.ok(burst.gaps === 0 && burst.spare < 0.04, `a pile-up is worked off: ${burst.spare}`);
+const uneven = hear(3000, (i) => (i % 40 === 39 ? 0.06 : i % 40 < 5 && i > 40 ? 0.05 - (i % 40) * 0.01 : 0)); // prettier-ignore
+assert.ok(uneven.gaps < 5, `uneven arrival is ridden out: ${uneven.gaps}`);
+const paused = new Pacer();
+paused.next(1, 0.01, 0);
+paused.next(5, 0.01, 3.99);
+assert.equal(paused.lead, new Pacer().lead, 'silence is no reason to hold back more');
+const quiet = new Pacer();
+const first = quiet.next(1, 0.01, 0).at;
+assert.ok(Math.abs(quiet.next(1.05, 0.01, 0.05).at - first - 0.06) < 1e-9, 'keeps a short silence');
+assert.ok(quiet.next(1.06, 0.01, -3).at > first + 0.06, 'a new start plays from now on');
+assert.deepEqual([...shorten(Float32Array.of(1, 1, 3, 3))], [1, 3]);
 const sound = new DataView(new ArrayBuffer(16));
 [16384, -32768, 0, 8192].forEach((s, i) => sound.setInt16(8 + i * 2, s, true));
 assert.deepEqual(

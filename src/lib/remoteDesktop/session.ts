@@ -416,6 +416,7 @@ export class RemoteSession {
     // Before a broken connection these were on, so they belong back.
     const { privacy, silent, prefs } = this.state;
     this.send({ t: 'set_audio', on: this.state.sound });
+    if (this.state.sound) this.audio.start();
     this.timer = setInterval(() => this.tick(), 1000);
     if (this.wantsToWatch) return;
     if (privacy) this.send({ t: 'privacy', on: true });
@@ -546,6 +547,7 @@ export class RemoteSession {
   setSound(on: boolean) {
     this.update({ sound: on });
     this.send({ t: 'set_audio', on });
+    if (on) this.audio.start();
     // A recording would wait for a sound track that is gone.
     if (!on && this.state.recording === null) this.audio.close();
   }

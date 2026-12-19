@@ -14,6 +14,7 @@ use super::protocol::{
     read_message, write_message, Control, RejectReason, Secret, ALPN, MAX_CONTROL_LEN, MAX_VIEWS,
 };
 use super::servers::Servers;
+use super::sound::{self, Incoming};
 use super::timer::Timer;
 use super::tunnel::{self, TerminalInput};
 use super::unattended::{self, ServiceState, Setup};
@@ -407,39 +408,55 @@ fn describe(error: LinkError) -> String {
 /// Marks a message to the WebView as sound; video starts with its codec.
 const AUDIO_KIND: u8 = 3;
 
-/// Passes sound on in 20 ms pieces: `[3, 0, 0, 0]`, the big-endian number of
+/// Passes sound on in 10 ms pieces: `[3, 0, 0, 0]`, the big-endian number of
 /// the first packet, then little-endian samples.
 async fn receive_audio(connection: Connection, forward: Arc<impl Fn(Vec<u8>) -> bool>) {
-    const BATCH: u32 = 4;
+    // 10 ms: fewer, larger pieces would only delay the sound.
+    const BATCH: u32 = 2;
+    let Ok(mut incoming) = Incoming::new() else {
+        return;
+    };
     let mut batch: Vec<u8> = Vec::new();
-    let mut next = 0u32;
-    let mut count = 0u32;
-    loop {
-        let received = tokio::time::timeout(Duration::from_millis(20), connection.read_datagram());
+    let (mut next, mut count) = (0u32, 0u32);
+    let mut open = true;
+    while open {
+        let lone = Instant::now() + Duration::from_millis(20);
+        let until = incoming.deadline().map_or(lone, |at| at.min(lone));
+        let received = tokio::time::timeout_at(until.into(), connection.read_datagram());
         let packet = match received.await {
             Ok(Ok(packet)) => Some(packet),
             Ok(Err(_)) => return,
             Err(_) => None,
         };
-        let parsed = packet
-            .as_deref()
-            .and_then(|p| p.split_first_chunk::<4>())
-            .map(|(sequence, samples)| (u32::from_be_bytes(*sequence), samples));
-        let follows = matches!(parsed, Some((sequence, _)) if sequence == next);
-        if count > 0 && (!follows || count == BATCH) {
-            count = 0;
-            if !forward(std::mem::take(&mut batch)) {
-                return;
+        let mut out = |sequence: u32, samples: &[i16; sound::SAMPLES]| {
+            if count > 0 && sequence != next {
+                count = 0;
+                open &= forward(std::mem::take(&mut batch));
             }
-        }
-        if let Some((sequence, samples)) = parsed {
             if count == 0 {
                 batch.extend_from_slice(&[AUDIO_KIND, 0, 0, 0]);
                 batch.extend_from_slice(&sequence.to_be_bytes());
             }
-            batch.extend_from_slice(samples);
+            batch.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
             next = sequence.wrapping_add(1);
             count += 1;
+            if count == BATCH {
+                count = 0;
+                open &= forward(std::mem::take(&mut batch));
+            }
+        };
+        let now = Instant::now();
+        let parsed = packet.as_deref().and_then(|p| p.split_first_chunk::<4>());
+        if let Some((sequence, piece)) = parsed {
+            incoming.take(now, u32::from_be_bytes(*sequence), piece, &mut out);
+        }
+        if incoming.deadline().is_some_and(|at| at <= now) {
+            incoming.give_up(now, &mut out);
+        }
+        // Nothing follows for now, so do not keep the last one back.
+        if packet.is_none() && now >= lone && count > 0 {
+            count = 0;
+            open &= forward(std::mem::take(&mut batch));
         }
     }
 }

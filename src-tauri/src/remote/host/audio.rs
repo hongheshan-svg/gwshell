@@ -1,33 +1,68 @@
-//! Splitting captured sound into packets. Uncompressed on purpose: 1.5 Mbit/s
-//! is small next to the video, and a codec would add latency.
+//! Splitting captured sound into packets.
 
-/// 5 ms of 48 kHz stereo, which fits one datagram on any path.
-const SAMPLES: usize = 240 * 2;
+use crate::remote::sound::{Encoder, SAMPLES};
+use std::collections::VecDeque;
 
-#[derive(Default)]
+/// How many packets later a copy follows: losses often come in pairs.
+const COPY_AFTER: usize = 2;
+/// Silent pieces still sent, so that the last sound fades out properly and
+/// is not taken for lost.
+const FADE: u32 = 8;
+
 pub struct Packetizer {
+    encoder: Encoder,
     pending: Vec<i16>,
     sequence: u32,
+    silent: u32,
+    recent: VecDeque<Vec<u8>>,
 }
 
 impl Packetizer {
-    /// Each packet is a big-endian sequence number and little-endian samples.
-    pub fn push(&mut self, samples: &[i16], mut send: impl FnMut(Vec<u8>)) {
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            encoder: Encoder::new()?,
+            pending: Vec::new(),
+            sequence: 0,
+            silent: FADE,
+            recent: VecDeque::new(),
+        })
+    }
+
+    /// Each packet is a big-endian sequence number and 5 ms of sound. With
+    /// `twice` a copy of each follows, for a line that loses some.
+    pub fn push(&mut self, samples: &[i16], twice: bool, mut send: impl FnMut(Vec<u8>)) {
         self.pending.extend_from_slice(samples);
-        let whole = self.pending.len() / SAMPLES * SAMPLES;
-        for chunk in self.pending[..whole].chunks_exact(SAMPLES) {
+        let pending = std::mem::take(&mut self.pending);
+        let mut chunks = pending.chunks_exact(SAMPLES);
+        for chunk in &mut chunks {
             let sequence = self.sequence;
             self.sequence = sequence.wrapping_add(1);
+            let Ok(chunk) = <&[i16; SAMPLES]>::try_from(chunk) else {
+                continue;
+            };
             // Silence need not travel; the gap in the numbers stands for it.
-            if chunk.iter().all(|s| *s == 0) {
+            self.silent = if chunk.iter().all(|s| *s == 0) {
+                self.silent.saturating_add(1)
+            } else {
+                0
+            };
+            if self.silent > FADE {
+                self.recent.clear();
                 continue;
             }
-            let mut packet = Vec::with_capacity(4 + SAMPLES * 2);
-            packet.extend_from_slice(&sequence.to_be_bytes());
-            packet.extend(chunk.iter().flat_map(|s| s.to_le_bytes()));
-            send(packet);
+            let Some(piece) = self.encoder.encode(chunk) else {
+                continue;
+            };
+            let packet = [&sequence.to_be_bytes()[..], &piece].concat();
+            send(packet.clone());
+            self.recent.push_back(packet);
+            if self.recent.len() > COPY_AFTER {
+                if let Some(copy) = self.recent.pop_front().filter(|_| twice) {
+                    send(copy);
+                }
+            }
         }
-        self.pending.drain(..whole);
+        self.pending = chunks.remainder().to_vec();
     }
 }
 
@@ -36,17 +71,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packets_are_even_sized_and_silence_leaves_a_gap() {
-        let mut packetizer = Packetizer::default();
+    fn pieces_are_numbered_and_long_silence_leaves_a_gap() {
+        let mut packetizer = Packetizer::new().unwrap();
         let mut sent = Vec::new();
-        packetizer.push(&[1; 300], |p| sent.push(p));
+        packetizer.push(&[0; 480], false, |p| sent.push(p[3]));
+        packetizer.push(&[100; 300], false, |p| sent.push(p[3]));
         assert!(sent.is_empty());
-        packetizer.push(&[1; 180], |p| sent.push(p));
-        packetizer.push(&[0; 480], |p| sent.push(p));
-        packetizer.push(&[-2; 480], |p| sent.push(p));
-        assert_eq!(sent.len(), 2);
-        assert!(sent.iter().all(|p| p.len() == 964));
-        assert_eq!(sent[0][..6], [0, 0, 0, 0, 1, 0]);
-        assert_eq!(sent[1][..6], [0, 0, 0, 2, 0xfe, 0xff]);
+        packetizer.push(&[100; 180], false, |p| sent.push(p[3]));
+        packetizer.push(&[0; 480 * 20], false, |p| sent.push(p[3]));
+        packetizer.push(&[100; 480], false, |p| sent.push(p[3]));
+        assert_eq!(sent, [1, 2, 3, 4, 5, 6, 7, 8, 9, 22]);
+    }
+
+    #[test]
+    fn copies_follow_a_little_later() {
+        let mut packetizer = Packetizer::new().unwrap();
+        let mut sent = Vec::new();
+        packetizer.push(&[100; 480 * 4], true, |p| sent.push(p[3]));
+        assert_eq!(sent, [0, 1, 2, 0, 3, 1]);
     }
 }
