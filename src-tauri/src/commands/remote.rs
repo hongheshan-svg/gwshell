@@ -5,11 +5,12 @@ use crate::remote::manager::{
     unlock_key, Connecting, HostOptions, HostStatus, Request, ViewWindow, Visitor,
 };
 use crate::remote::notes::Stroke;
-use crate::remote::protocol::Control;
+use crate::remote::protocol::{Control, PowerAction};
 use crate::remote::saving::{self, Saving};
 use crate::remote::servers::Servers;
 use crate::remote::tunnel::TerminalInput;
 use crate::state::{find_session, AppState};
+use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +59,38 @@ pub async fn remote_host_answer(
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     state.remote.answer(id, accept);
+    Ok(())
+}
+
+/// Choose the next one-time password instead of getting a random one.
+#[tauri::command]
+pub async fn remote_host_choose_code(
+    code: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.remote.choose_code(code).await
+}
+
+#[derive(Serialize)]
+pub struct PlannedPower {
+    action: PowerAction,
+    left_ms: u64,
+}
+
+/// Whether a visitor has told this computer to go off later.
+#[tauri::command]
+pub async fn remote_host_power_plan(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<PlannedPower>, String> {
+    Ok(state.remote.timer.plan().map(|plan| PlannedPower {
+        action: plan.action,
+        left_ms: plan.left().as_millis() as u64,
+    }))
+}
+
+#[tauri::command]
+pub async fn remote_host_power_cancel(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.remote.timer.cancel();
     Ok(())
 }
 

@@ -127,7 +127,7 @@ windows-capture = "2"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 evdev = "0.13"
-x11rb = { version = "0.14", features = ["randr", "shm", "xfixes"] }
+x11rb = { version = "0.14", features = ["damage", "randr", "shm", "xfixes"] }
 
 # Lets the shared software pipeline be tested on macOS too.
 [target.'cfg(target_os = "macos")'.dev-dependencies]

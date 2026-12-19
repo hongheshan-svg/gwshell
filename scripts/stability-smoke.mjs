@@ -314,6 +314,8 @@ function checkCapabilitiesAllowlist() {
     'core:window:allow-show',
     'core:window:allow-hide',
     'core:window:allow-set-focus',
+    // Only for keeping the pointer in the window during remote control.
+    'core:window:allow-set-cursor-grab',
     'updater:allow-check',
     'updater:allow-download-and-install',
     'deep-link:default',

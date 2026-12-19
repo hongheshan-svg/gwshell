@@ -14,6 +14,7 @@ use super::protocol::{
     read_message, write_message, Control, RejectReason, Secret, ALPN, MAX_CONTROL_LEN, MAX_VIEWS,
 };
 use super::servers::Servers;
+use super::timer::Timer;
 use super::tunnel::{self, TerminalInput};
 use super::unattended::{self, ServiceState, Setup};
 use super::visitors::{is_temporary, Visitors};
@@ -40,6 +41,8 @@ const HOST_EVENT: &str = "remote-host-changed";
 const MIN_PASSWORD_LEN: usize = 8;
 /// Each gets the whole picture, which the connection here has to carry.
 const MAX_WATCHERS: usize = 4;
+/// How long before this computer goes off the window comes to the front.
+const WARNING: Duration = Duration::from_secs(60);
 /// How long the user has to answer before a visitor is turned away.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -58,6 +61,8 @@ struct HostConfig {
     unattended: bool,
     /// Offer one-time passwords next to the permanent one.
     temporary: bool,
+    /// Accept nothing but those.
+    temporary_only: bool,
     /// Let the user decide about every connection.
     ask_first: bool,
     /// Closing the window ends hosting, instead of hiding the app.
@@ -80,6 +85,7 @@ pub struct HostOptions {
     pub keep_awake: bool,
     pub unattended: bool,
     pub temporary: bool,
+    pub temporary_only: bool,
     pub ask_first: bool,
     pub quit_on_close: bool,
     pub lock_app: bool,
@@ -125,6 +131,15 @@ fn displayable(name: &str) -> String {
 }
 
 impl HostConfig {
+    /// Whether this kind of password opens the door at all.
+    fn accepts(&self, temporary: bool) -> bool {
+        if temporary {
+            self.temporary
+        } else {
+            !self.temporary_only
+        }
+    }
+
     fn setup(&self, servers: Servers) -> Setup {
         Setup {
             code: self.code.clone(),
@@ -145,6 +160,7 @@ impl HostConfig {
             keep_awake: self.keep_awake,
             unattended: self.unattended,
             temporary: self.temporary,
+            temporary_only: self.temporary_only,
             ask_first: self.ask_first,
             quit_on_close: self.quit_on_close,
             lock_app: self.lock_app,
@@ -254,6 +270,8 @@ pub struct RemoteManager {
     terminals: Mutex<HashMap<String, mpsc::Sender<TerminalInput>>>,
     windows: Mutex<Vec<ViewWindow>>,
     screens: Screens,
+    /// When this computer goes off, if a controller has planned it.
+    pub timer: Timer,
     /// What a controller has drawn on this computer's screens.
     pub notes: Arc<Board>,
 }
@@ -578,6 +596,7 @@ impl RemoteManager {
             config.lock_at_end = options.lock_at_end;
             // The service has no window to show or ask anything in.
             config.temporary = options.temporary && !options.unattended;
+            config.temporary_only = options.temporary_only && config.temporary;
             config.ask_first = options.ask_first && !options.unattended;
             if let Some(password) = password {
                 config.password = password;
@@ -618,6 +637,10 @@ impl RemoteManager {
         })
         .await?;
         self.stop_host().await;
+        if !enabled {
+            // Whoever planned it has no say here any more.
+            self.timer.cancel();
+        }
         if enabled && !unattended {
             self.start_host(state, app).await?;
         }
@@ -649,6 +672,15 @@ impl RemoteManager {
     /// Replace the one-time password.
     pub fn renew_code(&self) {
         self.visitors.lock().renew();
+    }
+
+    /// Set the next one-time password by hand.
+    pub async fn choose_code(&self, code: String) -> Result<(), String> {
+        self.check_unguarded().await?;
+        let mut visitors = self.visitors.lock();
+        visitors
+            .choose(code, Instant::now())
+            .map_err(str::to_string)
     }
 
     /// Who is waiting for the user's answer.
@@ -707,7 +739,9 @@ impl RemoteManager {
         let notify = Arc::new(move || {
             let _ = app.emit(HOST_EVENT, ());
             // The question must be seen, or it is always answered with no.
-            if manager.asking.lock().is_some() {
+            // So must the last chance to stop this computer from going off.
+            let soon = manager.timer.plan().is_some_and(|p| p.left() <= WARNING);
+            if soon || manager.asking.lock().is_some() {
                 crate::tray::show(&app);
             }
         });
@@ -758,6 +792,7 @@ impl RemoteManager {
             keep_awake: setup.keep_awake,
             unattended: true,
             temporary: false,
+            temporary_only: false,
             ask_first: false,
             quit_on_close: false,
             lock_app: false,
@@ -837,11 +872,12 @@ impl RemoteManager {
                         let peer = *connection.remote_id().as_bytes();
                         let asked_for_code = AtomicBool::new(false);
                         let password = |peer: &[u8; 32], temporary: bool| {
+                            // An empty one lets nobody in.
+                            if !config.accepts(temporary) {
+                                return String::new();
+                            }
                             if !temporary {
                                 return config.password.clone();
-                            }
-                            if !config.temporary {
-                                return String::new();
                             }
                             asked_for_code.store(true, Ordering::Relaxed);
                             let mut visitors = manager.visitors.lock();
@@ -864,8 +900,31 @@ impl RemoteManager {
                 }
             })
         };
+        let planner = {
+            let mut plans = self.timer.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    let plan = *plans.borrow_and_update();
+                    if let Some(plan) = plan {
+                        let wait = plan.left().saturating_sub(WARNING);
+                        if let Ok(changed) = tokio::time::timeout(wait, plans.changed()).await {
+                            if changed.is_err() {
+                                return;
+                            }
+                            notify();
+                            continue;
+                        }
+                        notify();
+                    }
+                    if plans.changed().await.is_err() {
+                        return;
+                    }
+                    notify();
+                }
+            })
+        };
         let mut runtime = self.host.lock();
-        runtime.tasks.extend([announcer, acceptor]);
+        runtime.tasks.extend([announcer, acceptor, planner]);
         runtime._awake = keep_awake.then(|| Awake::start(false)).flatten();
         Ok(())
     }
@@ -1036,6 +1095,7 @@ impl RemoteManager {
             let platform = self.screens.open(platform, false);
             let desk = Desk {
                 watch: true,
+                timer: self.timer.clone(),
                 ..Default::default()
             };
             let _ = host::session::run(link, platform, None, Rights::default(), desk).await;
@@ -1099,6 +1159,7 @@ impl RemoteManager {
             offering: Some(offering),
             watch: false,
             lock_at_end: config.lock_at_end,
+            timer: self.timer.clone(),
             idle: (config.idle_minutes > 0)
                 .then(|| Duration::from_secs(u64::from(config.idle_minutes) * 60)),
         };
@@ -1657,6 +1718,22 @@ mod tests {
             told.push(last.unwrap());
         }
         (verdict, told)
+    }
+
+    #[test]
+    fn each_kind_of_password_can_be_turned_off() {
+        let config = |temporary, temporary_only| HostConfig {
+            temporary,
+            temporary_only,
+            ..Default::default()
+        };
+        let accepts = |c: HostConfig| (c.accepts(true), c.accepts(false));
+        assert_eq!(accepts(config(false, false)), (false, true));
+        assert_eq!(accepts(config(true, false)), (true, true));
+        assert_eq!(accepts(config(true, true)), (true, false));
+        // Settings from before this existed keep the permanent password.
+        let old: HostConfig = serde_json::from_str(r#"{"temporary":true}"#).unwrap();
+        assert_eq!(accepts(old), (true, true));
     }
 
     #[tokio::test]

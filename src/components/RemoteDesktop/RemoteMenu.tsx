@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Toggle } from '../Settings/SettingsControls';
+import { Sel, Toggle } from '../Settings/SettingsControls';
 import type { RemoteDisplay, RemoteSession, RemoteState } from '../../lib/remoteDesktop/session';
 import { bitrateFor, MAX_BITRATE_MBPS, MIN_OPACITY, ZOOMS } from '../../lib/remoteDesktop/prefs';
 import { clock } from '../../lib/remoteDesktop/clock';
 import { canRecord } from '../../lib/remoteDesktop/recording';
-import { LOCAL_MAC } from '../../lib/remoteDesktop/input';
+import { LOCAL_MAC, LOCAL_WINDOWS, type PowerAction } from '../../lib/remoteDesktop/input';
+
+/** Minutes until the other computer goes off. */
+const POWER_DELAYS = [0, 10, 30, 60, 120, 240];
 
 const ms = (value: number | null) => (value === null ? '–' : `${Math.round(value)} ms`);
 
@@ -40,9 +43,16 @@ export const RemoteMenu: React.FC<{
     if (stuck && !(await ask(t('remote_lock_at_end'), t('remote_lock_confirm')))) return;
     session.setPrefs({ lockAtEnd: on });
   };
-  const power = async (action: 'restart' | 'shutdown') => {
+  const [delay, setDelay] = useState(0);
+  const { powerPlan } = state;
+  // An older version there cannot wait.
+  const wait = powerPlan === undefined ? 0 : delay;
+  const power = async (action: PowerAction) => {
     const title = t(action === 'restart' ? 'remote_restart' : 'remote_shutdown');
-    if (await ask(title, t('remote_power_confirm'))) session.power(action);
+    const warning = wait
+      ? t('remote_power_later_confirm', { minutes: wait })
+      : t('remote_power_confirm');
+    if (await ask(title, warning)) session.power(action, wait);
   };
   // The main picture has its display already.
   const others = state.displays.filter(
@@ -136,6 +146,14 @@ export const RemoteMenu: React.FC<{
           (on) => session.setPrefs({ keepModifiers: !on }),
           t('remote_swap_modifiers_desc'),
         )}
+      {LOCAL_WINDOWS &&
+        !state.watching &&
+        row(
+          t('remote_confine'),
+          prefs.confinePointer,
+          (on) => session.setPrefs({ confinePointer: on }),
+          t('remote_confine_desc'),
+        )}
       {session.mini && (
         <label className="remote-menu-row">
           <span>{t('remote_mini_opacity')}</span>
@@ -202,14 +220,45 @@ export const RemoteMenu: React.FC<{
             t('remote_silence_desc'),
           )}
           {row(t('remote_lock_at_end'), prefs.lockAtEnd, (on) => void setLockAtEnd(on))}
-          <div className="remote-menu-row">
-            <button type="button" onClick={() => void power('restart')}>
-              {t('remote_restart')}
-            </button>
-            <button type="button" onClick={() => void power('shutdown')}>
-              {t('remote_shutdown')}
-            </button>
-          </div>
+          {powerPlan ? (
+            <div className="remote-menu-row">
+              <span>
+                {t(
+                  powerPlan.action === 'restart' ? 'remote_plan_restart' : 'remote_plan_shutdown',
+                  {
+                    time: clock(powerPlan.at - performance.now()),
+                  },
+                )}
+              </span>
+              <button type="button" onClick={() => session.cancelPower()}>
+                {t('remote_plan_cancel')}
+              </button>
+            </div>
+          ) : (
+            <>
+              {powerPlan === null && (
+                <div className="remote-menu-row">
+                  <span>{t('remote_power_when')}</span>
+                  <Sel
+                    value={String(delay)}
+                    options={POWER_DELAYS.map((minutes) => ({
+                      value: String(minutes),
+                      label: minutes ? t('remote_power_after', { minutes }) : t('remote_power_now'),
+                    }))}
+                    onChange={(minutes) => setDelay(Number(minutes))}
+                  />
+                </div>
+              )}
+              <div className="remote-menu-row">
+                <button type="button" onClick={() => void power('restart')}>
+                  {t('remote_restart')}
+                </button>
+                <button type="button" onClick={() => void power('shutdown')}>
+                  {t('remote_shutdown')}
+                </button>
+              </div>
+            </>
+          )}
         </>
       )}
       {others.length > 0 && (

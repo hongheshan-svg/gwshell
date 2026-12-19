@@ -23,8 +23,8 @@ pub struct Picture {
 }
 
 pub trait Grabber {
-    /// Refresh `picture`; false when the screen has not changed. Waits no
-    /// longer than `wait`.
+    /// Refresh `picture`; false when the screen has not changed. Waits for a
+    /// change, but no longer than `wait`.
     fn grab(&mut self, picture: &mut Picture, wait: Duration) -> Result<bool, String>;
 }
 
@@ -303,6 +303,9 @@ fn share_out(encoder: &mut Encoder) {
     }
 }
 
+/// Until the next look at a gate that was shut.
+pub const RETRY: Duration = Duration::from_millis(2);
+
 pub fn run<G: Grabber>(
     mut grabber: G,
     config: EncoderConfig,
@@ -320,12 +323,25 @@ pub fn run<G: Grabber>(
     let mut pending = false;
     while !controls.stopped() {
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
-        next = (next + interval).max(Instant::now());
-        pending |= grabber.grab(&mut picture, interval)?;
+        let begun = Instant::now();
+        // What is due already must not wait for yet another change.
+        let wait = if pending || controls.keyframe_due() {
+            Duration::ZERO
+        } else {
+            interval
+        };
+        pending |= grabber.grab(&mut picture, wait)?;
         let keyframe = controls.keyframe_due();
-        if picture.pixels.is_empty() || !(pending || keyframe) || !gate() {
+        if picture.pixels.is_empty() || !(pending || keyframe) {
+            next = begun + interval;
             continue;
         }
+        if !gate() {
+            next = Instant::now() + RETRY;
+            continue;
+        }
+        // Keep the beat after a slightly late frame, but never catch up.
+        next = (next + interval).max(Instant::now());
         if let Some(bitrate) = controls.take_bitrate() {
             set_bitrate(&mut encoder, bitrate);
         }
@@ -432,6 +448,49 @@ mod tests {
         video.set_bitrate(500);
         video.request_keyframe();
         assert!((0..10).any(|_| next().keyframe));
+    }
+
+    #[test]
+    fn a_picture_held_back_goes_out_as_soon_as_it_may() {
+        struct Once(bool);
+        impl Grabber for Once {
+            fn grab(&mut self, picture: &mut Picture, wait: Duration) -> Result<bool, String> {
+                if std::mem::replace(&mut self.0, false) {
+                    *picture = solid(320, 180, [10, 80, 160]);
+                    return Ok(true);
+                }
+                std::thread::sleep(wait);
+                Ok(false)
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let config = EncoderConfig {
+            codec: Codec::H264,
+            width: 320,
+            height: 180,
+            // A beat of a second, which would show if it were waited for.
+            fps: 1,
+            bitrate_kbps: 2000,
+        };
+        let sink: VideoSink = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let (open, asked) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (gate_open, gate_asked) = (open.clone(), asked.clone());
+        let gate = Arc::new(move || {
+            gate_asked.store(true, Ordering::Release);
+            gate_open.load(Ordering::Acquire)
+        });
+        let _video = start(|| Ok(Once(true)), config, gate, sink).unwrap();
+        while !asked.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        open.store(true, Ordering::Release);
+        let event = rx.recv_timeout(Duration::from_millis(500));
+        assert!(matches!(event, Ok(VideoEvent::Frame(_))));
     }
 
     #[test]

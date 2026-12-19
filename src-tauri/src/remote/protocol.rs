@@ -218,6 +218,13 @@ pub enum Control {
     Power {
         action: PowerAction,
     },
+    /// The same later, even without us; or not any more. Not a field of
+    /// `Power`: an older host would miss it and do it right away.
+    PowerTimer {
+        action: Option<PowerAction>,
+        #[serde(default)]
+        minutes: u32,
+    },
     MouseButton {
         button: MouseButton,
         down: bool,
@@ -270,6 +277,11 @@ pub enum Control {
     },
     Cursor {
         cursor: Cursor,
+    },
+    /// What `PowerTimer` has led to, at the start and on changes.
+    PowerPlan {
+        action: Option<PowerAction>,
+        left_s: u64,
     },
 
     // Either way

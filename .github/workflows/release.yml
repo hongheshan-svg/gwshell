@@ -55,7 +55,11 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          shared-key: release-${{ matrix.label }}
+          # Changed with the NASM step: an encoder cached without it stays slow.
+          shared-key: release-nasm-${{ matrix.label }}
+
+      - name: Setup NASM
+        uses: ./.github/actions/setup-nasm
 
       - name: Setup Node.js & install dependencies
         uses: ./.github/actions/setup-node-ci

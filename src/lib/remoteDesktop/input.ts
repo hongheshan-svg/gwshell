@@ -2,6 +2,8 @@
 
 import type { PadMessage } from './gamepad';
 
+export type PowerAction = 'restart' | 'shutdown';
+
 export type RemoteMessage =
   | PadMessage
   | { t: 'mouse_move'; view: number; x: number; y: number }
@@ -10,7 +12,8 @@ export type RemoteMessage =
   | { t: 'privacy'; on: boolean }
   | { t: 'lock_at_end'; on: boolean }
   | { t: 'silence'; on: boolean }
-  | { t: 'power'; action: 'restart' | 'shutdown' }
+  | { t: 'power'; action: PowerAction }
+  | { t: 'power_timer'; action: PowerAction | null; minutes: number }
   | { t: 'mouse_button'; button: 'left' | 'middle' | 'right' | 'back' | 'forward'; down: boolean }
   | { t: 'scroll'; dx: number; dy: number }
   | { t: 'key'; code: string; down: boolean }
@@ -40,6 +43,8 @@ export type RemoteMessage =
     };
 
 export const LOCAL_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac');
+export const LOCAL_WINDOWS =
+  typeof navigator !== 'undefined' && navigator.userAgent.includes('Windows');
 
 /**
  * Swap Command and Control between a Mac and anything else, so Cmd+C here is

@@ -17,6 +17,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { TabInfo } from '../../types';
 import type { TranslationKeys } from '../../i18n';
 import { useConfirm } from '../../hooks/useConfirm';
@@ -39,6 +40,7 @@ import { loadShortcuts, saveShortcuts, type Action } from '../../lib/remoteDeskt
 import { useFileDrop } from '../../lib/remoteDesktop/drop';
 import { RemoteSaved } from './RemoteSaved';
 import { clock } from '../../lib/remoteDesktop/clock';
+import { LOCAL_WINDOWS } from '../../lib/remoteDesktop/input';
 import { RemoteStage } from './RemoteStage';
 
 const ERROR_KEYS: Record<string, TranslationKeys> = {
@@ -164,6 +166,28 @@ export const RemoteDesktopView: React.FC<{
     return () => document.removeEventListener('pointerlockchange', onChange);
   }, []);
 
+  const confined = here && LOCAL_WINDOWS && state.prefs.confinePointer;
+  useEffect(() => {
+    if (!confined) return;
+    const win = getCurrentWindow();
+    const grab = (on: boolean) => void win.setCursorGrab(on).catch(console.error);
+    // The area is fixed when asked for, so follow the window.
+    const hold = () => grab(document.hasFocus());
+    const release = () => grab(false);
+    hold();
+    window.addEventListener('focus', hold);
+    window.addEventListener('resize', hold);
+    window.addEventListener('blur', release);
+    const moved = win.onMoved(hold);
+    return () => {
+      window.removeEventListener('focus', hold);
+      window.removeEventListener('resize', hold);
+      window.removeEventListener('blur', release);
+      void moved.then((off) => off());
+      release();
+    };
+  }, [confined]);
+
   const pressCombo = (codes: string[]) => {
     codes.forEach((code) => session.send({ t: 'key', code, down: true }));
     [...codes].reverse().forEach((code) => session.send({ t: 'key', code, down: false }));
@@ -278,7 +302,7 @@ export const RemoteDesktopView: React.FC<{
       <div className="remote-toolbar">
         <span className="remote-peer">{state.peerName || tab.title}</span>
         {state.watching && (
-          <span className="remote-stats" title={t('remote_watching_hint')}>
+          <span className="remote-stats remote-route" title={t('remote_watching_hint')}>
             {t('remote_watching')}
           </span>
         )}

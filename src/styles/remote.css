@@ -55,6 +55,10 @@
 .remote-route {
   flex: none;
 }
+.remote-toolbar :is(button, select):disabled {
+  opacity: 0.35;
+  cursor: default;
+}
 .remote-notice {
   padding: 5px 10px;
   background: #7c2d12;
@@ -490,6 +494,10 @@
   box-shadow: var(--shadow-lg);
   font-size: 12px;
 }
+/* Above the bar that tells who is here. */
+.remote-visitor + .remote-power-plan {
+  bottom: 84px;
+}
 .remote-visitor span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -516,6 +524,9 @@
   white-space: nowrap;
 }
 
+.remote-menu-row > span:has(+ .settings-select) {
+  flex: none;
+}
 .remote-menu-row .settings-toggle {
   flex: none;
 }

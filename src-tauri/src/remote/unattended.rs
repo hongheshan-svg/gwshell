@@ -670,7 +670,7 @@ mod service {
     mod tests {
         use super::*;
         use crate::remote::protocol::{
-            read_message, write_message, Control, Secret, MAX_CONTROL_LEN,
+            read_message, write_message, Control, Secret, VideoHeader, MAX_CONTROL_LEN,
         };
         use crate::remote::{link, rendezvous};
 
@@ -771,13 +771,18 @@ mod service {
                             let frame = link::receive_frame(&connection).await.unwrap();
                             // The second header byte marks keyframes.
                             if frame[1] & 1 == 1 {
-                                return frame.len();
+                                return frame;
                             }
                         }
                     };
-                    let size = tokio::time::timeout(Duration::from_secs(20), wait).await;
-                    println!("{label}: {size:?}");
-                    size.unwrap()
+                    let frame = tokio::time::timeout(Duration::from_secs(20), wait).await;
+                    println!("{label}: {:?}", frame.as_ref().map(Vec::len));
+                    let frame = frame.unwrap();
+                    if let Ok(folder) = std::env::var("GWSHELL_DUMP") {
+                        let picture = &frame[VideoHeader::LEN..];
+                        let file = format!("{}.h264", label.replace(' ', "-"));
+                        std::fs::write(Path::new(&folder).join(file), picture).unwrap();
+                    }
                 }
             };
             keyframe("desktop").await;
@@ -793,18 +798,40 @@ mod service {
             println!("{}", String::from_utf8_lossy(&locked.stdout).trim());
             // The workflow gives its throwaway account a known password.
             if let Ok(password) = std::env::var("GWSHELL_TEST_PASSWORD") {
-                let mut wait_for = async |wanted: bool| {
+                // Whether the sign-in screen first wants Ctrl+Alt+Del.
+                let policy = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+                let policy = std::process::Command::new("reg")
+                    .args(["query", policy, "/v", "DisableCAD"])
+                    .output()
+                    .unwrap();
+                println!("{}", String::from_utf8_lossy(&policy.stdout).trim());
+                let mut wait_for = async |wanted: bool, seconds| {
                     let wait = async { while lock_changes.recv().await != Some(wanted) {} };
-                    tokio::time::timeout(Duration::from_secs(30), wait)
-                        .await
-                        .unwrap_or_else(|_| panic!("locked: {wanted} was not reported"));
+                    let wait = tokio::time::timeout(Duration::from_secs(seconds), wait);
+                    wait.await.is_ok()
                 };
-                wait_for(true).await;
-                let password = Secret(password);
-                write_message(&mut session.control_tx, &Control::Unlock { password })
+                assert!(wait_for(true, 30).await, "the lock was not reported");
+                // The second one comes when the sign-in screen is surely there.
+                let mut opened = None;
+                for (attempt, label) in [(1, "after one attempt"), (2, "after two attempts")] {
+                    let password = Secret(password.clone());
+                    write_message(&mut session.control_tx, &Control::Unlock { password })
+                        .await
+                        .unwrap();
+                    if wait_for(false, 15).await {
+                        opened = Some(attempt);
+                        break;
+                    }
+                    write_message(
+                        &mut session.control_tx,
+                        &Control::RequestKeyframe { view: 0 },
+                    )
                     .await
                     .unwrap();
-                wait_for(false).await;
+                    keyframe(label).await;
+                }
+                println!("attempts needed: {opened:?}");
+                assert_eq!(opened, Some(1), "unlocking has to work at once");
                 println!("unlocked");
             }
             session.connection.close(0u32.into(), b"done");

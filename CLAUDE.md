@@ -15,7 +15,7 @@ GWShell is a Tauri 2 desktop SSH/terminal client: React + TypeScript frontend in
 - `crypto::tests` keyring tests can take minutes on macOS (Keychain access). This is not a hang.
 - `.npmrc` must keep `legacy-peer-deps=true` (xterm 6 addon betas have mismatched peer deps) and the pinned npmjs registry. Never regenerate `package-lock.json` through a personal or CN mirror: it breaks CI on US runners.
 
-Prerequisites: Node.js 20+, Rust 1.92+, plus the platform Tauri v2 prerequisites (C++ build tools on Windows, webkit2gtk on Linux).
+Prerequisites: Node.js 20+, Rust 1.92+, plus the platform Tauri v2 prerequisites (C++ build tools on Windows, webkit2gtk on Linux). On x86-64 Windows and Linux also NASM for release builds: without it the software video encoder (`openh264`) silently builds without its fast code. After installing it, run `cargo clean -p openh264-sys2`.
 
 ## Database migrations
 

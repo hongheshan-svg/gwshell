@@ -11,7 +11,11 @@ const SERVICE_ERRORS: Record<string, TranslationKeys> = {
   service_setup_failed: 'remote_unattended_failed',
   password_looks_temporary: 'remote_host_password_digits',
   being_controlled: 'remote_host_guarded',
+  code_needs_digits: 'remote_host_code_digits',
+  code_too_simple: 'remote_host_code_simple',
 };
+
+const HIDE_KEY = 'gwshell-remote-hide-code';
 
 interface HostStatus {
   enabled: boolean;
@@ -27,6 +31,7 @@ interface HostStatus {
   supported: boolean;
   unattended: boolean;
   temporary: boolean;
+  temporary_only: boolean;
   ask_first: boolean;
   quit_on_close: boolean;
   lock_app: boolean;
@@ -53,6 +58,7 @@ type HostOptions = Pick<
   | 'keep_awake'
   | 'unattended'
   | 'temporary'
+  | 'temporary_only'
   | 'ask_first'
   | 'quit_on_close'
   | 'lock_app'
@@ -164,7 +170,15 @@ export const RemoteHostSection: React.FC = () => {
   const { t } = useTranslation();
   const [status, setStatus] = useState<HostStatus | null>(null);
   const [password, setPassword] = useState('');
+  const [ownCode, setOwnCode] = useState('');
+  const [codeError, setCodeError] = useState<string | null>(null);
   const [reveal, setReveal] = useState(false);
+  /** For showing this screen to others. */
+  const [covered, setCovered] = useState(() => localStorage.getItem(HIDE_KEY) === '1');
+  const cover = () => {
+    localStorage.setItem(HIDE_KEY, covered ? '0' : '1');
+    setCovered(!covered);
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [vault, setVault] = useState(false);
@@ -208,11 +222,32 @@ export const RemoteHostSection: React.FC = () => {
     }
   };
 
+  /** Says what is wrong right there: the page is long. */
+  const chooseCode = async () => {
+    try {
+      await invoke('remote_host_choose_code', { code: ownCode });
+      setCodeError(null);
+      setOwnCode('');
+      refresh();
+    } catch (e) {
+      const code = String(e);
+      setCodeError(SERVICE_ERRORS[code] ? t(SERVICE_ERRORS[code]) : code);
+    }
+  };
+
   if (!status) return error ? <div className="settings-desc">{error}</div> : null;
 
   const configure = (patch: Partial<HostOptions>, newPassword: string | null = null) => {
     const { enabled, sync_clipboard, allow_files, allow_shell, keep_awake, unattended } = status;
-    const { temporary, ask_first, quit_on_close, lock_app, idle_minutes, lock_at_end } = status;
+    const {
+      temporary,
+      temporary_only,
+      ask_first,
+      quit_on_close,
+      lock_app,
+      idle_minutes,
+      lock_at_end,
+    } = status;
     const options: HostOptions = {
       enabled,
       sync_clipboard,
@@ -221,6 +256,7 @@ export const RemoteHostSection: React.FC = () => {
       keep_awake,
       unattended,
       temporary,
+      temporary_only,
       ask_first,
       quit_on_close,
       lock_app,
@@ -268,8 +304,11 @@ export const RemoteHostSection: React.FC = () => {
           {option('enabled', 'remote_host_enable', 'remote_host_enable_desc')}
           <Row label={t('remote_code')}>
             <code style={{ fontSize: 16, userSelect: 'text' }}>
-              {status.code.replace(/(\d{3})(?=\d)/g, '$1 ')}
+              {covered ? '••• ••• ••• •••' : status.code.replace(/(\d{3})(?=\d)/g, '$1 ')}
             </code>
+            <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={cover}>
+              {t(covered ? 'remote_show' : 'remote_hide')}
+            </button>
           </Row>
           <Row label={t('remote_password')} desc={t('remote_host_password_desc')}>
             <code style={{ userSelect: 'text' }}>{reveal ? status.password : '••••••••'}</code>
@@ -309,7 +348,7 @@ export const RemoteHostSection: React.FC = () => {
               {status.temporary_password && (
                 <Row label={t('remote_host_code')} desc={t('remote_host_code_desc')}>
                   <code style={{ fontSize: 16, userSelect: 'text' }}>
-                    {status.temporary_password}
+                    {covered ? '••••••••' : status.temporary_password}
                   </code>
                   <button
                     type="button"
@@ -321,6 +360,39 @@ export const RemoteHostSection: React.FC = () => {
                     {t('remote_host_code_renew')}
                   </button>
                 </Row>
+              )}
+              {status.temporary && (
+                <>
+                  {status.temporary_password && (
+                    <Row
+                      label={t('remote_host_own_code')}
+                      desc={codeError ?? t('remote_host_own_code_desc')}
+                    >
+                      <input
+                        className="settings-input"
+                        style={{ width: 120 }}
+                        inputMode="numeric"
+                        maxLength={8}
+                        value={ownCode}
+                        onChange={(e) => setOwnCode(e.target.value.replace(/\D/g, ''))}
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ marginLeft: 8 }}
+                        disabled={busy || ownCode.length !== 8}
+                        onClick={() => void chooseCode()}
+                      >
+                        {t('ssh_save')}
+                      </button>
+                    </Row>
+                  )}
+                  {option(
+                    'temporary_only',
+                    'remote_host_temporary_only',
+                    'remote_host_temporary_only_desc',
+                  )}
+                </>
               )}
               {option('ask_first', 'remote_host_ask', 'remote_host_ask_desc')}
             </>

@@ -14,8 +14,10 @@ use crate::remote::protocol::{
     read_message, write_message, Codec, Control, Cursor, Display, PowerAction, Secret, StrokePart,
     VideoHeader, MAX_CONTROL_LEN, MAX_VIEWS,
 };
+use crate::remote::timer::Timer;
 use crate::remote::wake;
 use iroh::endpoint::{Connection, ConnectionError};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -153,10 +155,17 @@ fn worker(
                 videos.remove(&view);
                 shown.insert(view, display);
                 let gated = flow.clone();
+                let beat = Duration::from_secs_f64(1.0 / f64::from(config.fps.max(1)));
+                let counted = Mutex::new(None::<Instant>);
                 let gate = Arc::new(move || {
                     let open = gated.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT;
                     if !open {
-                        gated.skipped.fetch_add(1, Ordering::Relaxed);
+                        // One picture may ask many times, but is missed once.
+                        let mut counted = counted.lock();
+                        if !counted.is_some_and(|at| at.elapsed() < beat) {
+                            *counted = Some(Instant::now());
+                            gated.skipped.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     open
                 });
@@ -409,6 +418,8 @@ pub struct Desk {
     pub idle: Option<Duration>,
     /// Lock the screen afterwards, whatever the controller asks for.
     pub lock_at_end: bool,
+    /// Switches this computer off later.
+    pub timer: Timer,
 }
 
 /// What somebody who only looks may ask for.
@@ -453,7 +464,11 @@ pub async fn run(
         watch,
         idle,
         lock_at_end,
+        timer,
     } = desk;
+    let mut plans = timer.subscribe();
+    // Tell the controller what is planned already.
+    plans.mark_changed();
     let allow_files = rights.files;
     let mut clipboard = clipboard;
     let Link {
@@ -499,6 +514,7 @@ pub async fn run(
     let _ = jobs.send(Job::LockAtEnd(lock_at_end));
     let (event_tx, mut events) = mpsc::unbounded_channel();
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
+    let later_tx = reply_tx.clone();
     // Ends by itself once the session drops the receiver.
     let (cursor_tx, mut cursors) = mpsc::channel::<Cursor>(1);
     let pointer = platform.clone();
@@ -624,6 +640,17 @@ pub async fn run(
                     Control::Power { action } => {
                         let _ = jobs.send(Job::Power(action));
                     }
+                    Control::PowerTimer { action: None, .. } => timer.cancel(),
+                    Control::PowerTimer { action: Some(action), minutes } => {
+                        // The session, and with it its platform, may be gone by then.
+                        let tell = later_tx.clone();
+                        timer.set(action, minutes, move || {
+                            if let Err(message) = super::power(action) {
+                                eprintln!("[remote] {message}");
+                                let _ = tell.send(Control::Error { message });
+                            }
+                        });
+                    }
                     Control::Unknown => {}
                     Control::SetAudio { on } => {
                         let _ = jobs.send(Job::Audio(on));
@@ -687,6 +714,16 @@ pub async fn run(
                 }
             }
             Some(message) = replies.recv() => {
+                if let Err(e) = write_message(&mut control_tx, &message).await {
+                    break Err(e);
+                }
+            }
+            Ok(()) = plans.changed() => {
+                let plan = *plans.borrow_and_update();
+                let message = Control::PowerPlan {
+                    action: plan.map(|p| p.action),
+                    left_s: plan.map_or(0, |p| p.left().as_secs()),
+                };
                 if let Err(e) = write_message(&mut control_tx, &message).await {
                     break Err(e);
                 }
@@ -914,6 +951,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switching_off_later_is_planned_for_the_computer_not_the_session() {
+        for watch in [false, true] {
+            let (mut controller, host, _endpoints) = connected_pair().await;
+            let timer = Timer::default();
+            let desk = Desk {
+                watch,
+                timer: timer.clone(),
+                ..Default::default()
+            };
+            let platform = Arc::new(FakePlatform::default());
+            let running = tokio::spawn(run(host, platform, None, Rights::default(), desk));
+            let shutdown = Some(PowerAction::Shutdown);
+            for action in [shutdown, None, shutdown] {
+                let order = Control::PowerTimer {
+                    action,
+                    minutes: 30,
+                };
+                write_message(&mut controller.control_tx, &order)
+                    .await
+                    .unwrap();
+            }
+            write_message(&mut controller.control_tx, &Control::Ping { sent_us: 1 })
+                .await
+                .unwrap();
+            let mut plans = vec![];
+            let mut answered = false;
+            // Plans that follow each other closely may be told as one.
+            while !answered || (!watch && plans.last() != Some(&shutdown)) || plans.is_empty() {
+                let message: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
+                    .await
+                    .unwrap();
+                match message {
+                    Control::PowerPlan { action, left_s } => {
+                        assert!(left_s <= 30 * 60);
+                        plans.push(action);
+                    }
+                    Control::Pong { .. } => answered = true,
+                    _ => {}
+                }
+            }
+            controller.connection.close(0u32.into(), b"");
+            running.await.unwrap().unwrap();
+            assert_eq!(timer.plan().map(|p| p.action), shutdown.filter(|_| !watch));
+        }
+    }
+
+    #[tokio::test]
     async fn someone_watching_sees_everything_and_changes_nothing() {
         let (mut controller, host, _endpoints) = connected_pair().await;
         let platform = FakePlatform::default();
@@ -1111,10 +1195,20 @@ mod tests {
         write_message(&mut controller.control_tx, &Control::Ping { sent_us: 42 })
             .await
             .unwrap();
-        let pong: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
-            .await
-            .unwrap();
-        assert_eq!(pong, Control::Pong { sent_us: 42 });
+        // The plan for switching off, which there is none of, comes unasked.
+        let mut told = vec![];
+        for _ in 0..2 {
+            let message: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
+                .await
+                .unwrap();
+            told.push(message);
+        }
+        assert!(told.contains(&Control::Pong { sent_us: 42 }), "{told:?}");
+        let no_plan = Control::PowerPlan {
+            action: None,
+            left_s: 0,
+        };
+        assert!(told.contains(&no_plan), "{told:?}");
 
         controller.connection.close(0u32.into(), b"bye");
         assert_eq!(running.await.unwrap(), Ok(()));

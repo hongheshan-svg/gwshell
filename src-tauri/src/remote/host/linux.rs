@@ -8,14 +8,20 @@ use super::{
 use crate::remote::protocol::{Control, Cursor, Display};
 use parking_lot::Mutex;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
+use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::ImageFormat;
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+
+/// From the first report to the look at the screen.
+const SETTLE: Duration = Duration::from_millis(1);
 
 /// Kept open, as the pointer is asked for many times a second.
 #[derive(Default)]
@@ -138,6 +144,8 @@ struct X11Grabber {
     monitor: MonitorInfo,
     segment: Segment,
     segment_xid: u32,
+    /// Tells when something is drawn, if the server can.
+    damage: Option<u32>,
 }
 
 impl X11Grabber {
@@ -155,18 +163,78 @@ impl X11Grabber {
             .and_then(|cookie| cookie.check().map_err(|e| e.to_string()));
         segment.release_id();
         attached?;
+        let damage = watch(&connection, root);
         Ok(Self {
             connection,
             root,
             monitor,
             segment,
             segment_xid,
+            damage,
         })
+    }
+
+    /// Wait until something is drawn anywhere, or `wait` is over.
+    fn rest(&self, wait: Duration) -> Result<(), String> {
+        let until = Instant::now() + wait;
+        let mut drawn = false;
+        loop {
+            while let Some(event) = self
+                .connection
+                .poll_for_event()
+                .map_err(|e| e.to_string())?
+            {
+                drawn |= matches!(event, Event::DamageNotify(_));
+            }
+            if drawn {
+                break;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let Some(_) = self.damage else {
+                std::thread::sleep(left);
+                return Ok(());
+            };
+            let mut socket = libc::pollfd {
+                fd: self.connection.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Rounded up, or the last bit would be spent asking.
+            let millis = left.as_millis() as i32 + 1;
+            // SAFETY: one entry, as stated, that outlives the call.
+            unsafe { libc::poll(&mut socket, 1, millis) };
+        }
+        if !wait.is_zero() {
+            // Programs draw in several steps; half a picture helps nobody.
+            std::thread::sleep(SETTLE);
+        }
+        Ok(())
     }
 }
 
+/// Ask to be told about everything that is drawn.
+fn watch(connection: &RustConnection, root: u32) -> Option<u32> {
+    connection.damage_query_version(1, 1).ok()?.reply().ok()?;
+    let damage = connection.generate_id().ok()?;
+    let created = connection.damage_create(damage, root, ReportLevel::NON_EMPTY);
+    created.ok()?.check().ok()?;
+    Some(damage)
+}
+
 impl Grabber for X11Grabber {
-    fn grab(&mut self, picture: &mut Picture, _wait: Duration) -> Result<bool, String> {
+    fn grab(&mut self, picture: &mut Picture, wait: Duration) -> Result<bool, String> {
+        self.rest(wait)?;
+        if let Some(damage) = self.damage {
+            // From here on it reports again. Before looking, so that nothing
+            // drawn meanwhile is missed.
+            self.connection
+                .damage_subtract(damage, x11rb::NONE, x11rb::NONE)
+                .map_err(|e| e.to_string())?;
+        }
+        // Looked at even without a report: not every driver tells everything.
         let m = &self.monitor;
         let reply = self
             .connection

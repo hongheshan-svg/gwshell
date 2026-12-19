@@ -31,8 +31,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          shared-key: remote-host-${{ matrix.os }}
+          shared-key: remote-host-nasm-${{ matrix.os }}
           cache-on-failure: true
+      - uses: ./.github/actions/setup-nasm
       - name: Linux packages
         if: runner.os == 'Linux'
         run: |
@@ -65,7 +66,21 @@ jobs:
           Write-Output "::add-mask::$env:GWSHELL_TEST_PASSWORD"
           net user $env:USERNAME $env:GWSHELL_TEST_PASSWORD
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Windows Server wants Ctrl+Alt+Del first; PCs at home do not.
+          $policy = "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+          reg query $policy /v DisableCAD
+          reg add $policy /v DisableCAD /t REG_DWORD /d 1 /f
+          $env:GWSHELL_DUMP = "$env:RUNNER_TEMP\pictures"
+          New-Item -ItemType Directory -Force $env:GWSHELL_DUMP | Out-Null
           cargo test --lib controls_the_lock_screen -- --ignored --nocapture
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v5
+        if: failure() && runner.os == 'Windows'
+        with:
+          name: lock-screen-pictures
+          path: ${{ runner.temp }}/pictures
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Live test (Linux)
         if: runner.os == 'Linux'
         working-directory: src-tauri
@@ -83,8 +98,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          shared-key: remote-package-windows
+          shared-key: remote-package-nasm-windows
           cache-on-failure: true
+      - uses: ./.github/actions/setup-nasm
       - uses: ./.github/actions/setup-node-ci
         with:
           node-version: 22

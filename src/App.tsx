@@ -61,6 +61,11 @@ const AppMenu = lazy(() =>
 const UpdateChecker = lazy(() =>
   import('./components/UpdateChecker/UpdateChecker').then((m) => ({ default: m.UpdateChecker })),
 );
+const RemotePowerPlan = lazy(() =>
+  import('./components/RemoteDesktop/RemotePowerPlan').then((m) => ({
+    default: m.RemotePowerPlan,
+  })),
+);
 const RemoteVisitor = lazy(() =>
   import('./components/RemoteDesktop/RemoteVisitor').then((m) => ({ default: m.RemoteVisitor })),
 );
@@ -174,6 +179,7 @@ function App() {
       {vaultLocked && <UnlockScreen />}
       <Suspense fallback={null}>
         <RemoteVisitor />
+        <RemotePowerPlan />
       </Suspense>
       <div className="app-root">
         <TitleBar />

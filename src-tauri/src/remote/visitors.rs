@@ -16,6 +16,20 @@ pub fn is_temporary(password: &str) -> bool {
     password.len() == CODE_DIGITS as usize && password.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Codes that would be tried first: few different digits, or counting.
+fn too_simple(code: &str) -> bool {
+    let digits = code.as_bytes();
+    let mut different = digits.to_vec();
+    different.sort_unstable();
+    different.dedup();
+    let steps = |by: u8| {
+        digits
+            .windows(2)
+            .all(|pair| (pair[0] - b'0' + by) % 10 == pair[1] - b'0')
+    };
+    different.len() < 4 || steps(1) || steps(9)
+}
+
 /// The latest controller, as long as it may come back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Visitor {
@@ -54,6 +68,19 @@ impl Visitors {
         if let Some(latest) = &mut self.latest {
             latest.code = None;
         }
+    }
+
+    /// A one-time password of the user's own choice. Used up like any other.
+    pub fn choose(&mut self, code: String, now: Instant) -> Result<(), &'static str> {
+        if !is_temporary(&code) {
+            return Err("code_needs_digits");
+        }
+        if too_simple(&code) {
+            return Err("code_too_simple");
+        }
+        self.renew();
+        self.code = Some((code, now));
+        Ok(())
     }
 
     /// The peer, if its earlier session still counts.
@@ -178,6 +205,21 @@ mod tests {
         assert_ne!(next, code);
         visitors.renew();
         assert_ne!(visitors.code(now), next);
+    }
+
+    #[test]
+    fn a_chosen_code_works_once_and_must_not_be_easy_to_guess() {
+        let (mut visitors, now) = (Visitors::default(), Instant::now());
+        for code in ["12345678", "87654321", "78901234", "11111111", "12121212"] {
+            assert_eq!(visitors.choose(code.into(), now), Err("code_too_simple"));
+        }
+        for code in ["1234567", "abcdefgh", ""] {
+            assert_eq!(visitors.choose(code.into(), now), Err("code_needs_digits"));
+        }
+        assert_eq!(visitors.choose("20418375".into(), now), Ok(()));
+        assert_eq!(visitors.expected(&ANN, now), "20418375");
+        visitors.admit(ANN, true, None);
+        assert_ne!(visitors.code(now), "20418375");
     }
 
     #[test]

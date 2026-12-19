@@ -22,6 +22,8 @@ export interface VideoPrefs {
   h264Only: boolean;
   /** Send Command as Command and Control as Control, whatever the system. */
   keepModifiers: boolean;
+  /** The pointer cannot leave the window. */
+  confinePointer: boolean;
   /** Of the mini window; 1 is solid. */
   miniOpacity: number;
   /** Of the host's sound here, up to 1. */
@@ -41,6 +43,7 @@ export const DEFAULT_PREFS: VideoPrefs = {
   showNetwork: false,
   h264Only: false,
   keepModifiers: false,
+  confinePointer: false,
   miniOpacity: 1,
   volume: 1,
 };
@@ -96,6 +99,7 @@ export function parsePrefs(json: string | null): VideoPrefs {
     showNetwork: saved.showNetwork === true,
     h264Only: saved.h264Only === true,
     keepModifiers: saved.keepModifiers === true,
+    confinePointer: saved.confinePointer === true,
     miniOpacity:
       typeof miniOpacity === 'number' && miniOpacity >= MIN_OPACITY && miniOpacity <= 1
         ? miniOpacity

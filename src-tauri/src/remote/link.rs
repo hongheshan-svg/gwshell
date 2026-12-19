@@ -186,14 +186,10 @@ async fn authenticate_controller(
         return Err(reject(&mut tx, RejectReason::TooManyAttempts).await);
     }
     let password = password(peer.as_bytes(), temporary);
-    // An empty password would let anyone in.
+    // An empty password would let anyone in. It stands for a kind that is not
+    // accepted, so the other side should get to try the other kind.
     if password.is_empty() {
-        let reason = if temporary {
-            RejectReason::WrongPassword
-        } else {
-            RejectReason::Declined
-        };
-        return Err(reject(&mut tx, reason).await);
+        return Err(reject(&mut tx, RejectReason::WrongPassword).await);
     }
 
     let exchange = Exchange::host(&password, peer.as_bytes(), endpoint.id().as_bytes());
@@ -416,7 +412,7 @@ pub mod tests {
         let pair = pair("", "", Default::default()).await;
         assert_eq!(
             pair.controller.err(),
-            Some(LinkError::Rejected(RejectReason::Declined))
+            Some(LinkError::Rejected(RejectReason::WrongPassword))
         );
     }
 

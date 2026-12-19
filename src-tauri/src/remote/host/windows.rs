@@ -95,28 +95,33 @@ impl Grabber for DxgiGrabber {
             }
             return Ok(false);
         };
-        let lost = match duplication.acquire_next_frame(wait.as_millis().max(1) as u32) {
-            Ok(mut frame) => {
-                // Pointer-only updates leave the desktop image untouched.
-                if frame.frame_info().LastPresentTime == 0 {
-                    return Ok(false);
+        let until = Instant::now() + wait;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match duplication.acquire_next_frame(left.as_millis().max(1) as u32) {
+                Ok(mut frame) => {
+                    // Pointer-only updates leave the desktop image untouched.
+                    if frame.frame_info().LastPresentTime == 0 {
+                        if Instant::now() >= until {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    let (width, height) = (frame.width() as usize, frame.height() as usize);
+                    let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
+                    picture.width = width;
+                    picture.height = height;
+                    picture.stride = buffer.row_pitch() as usize;
+                    picture.pixels.clear();
+                    picture.pixels.extend_from_slice(buffer.as_raw_buffer());
+                    return Ok(true);
                 }
-                let (width, height) = (frame.width() as usize, frame.height() as usize);
-                let mut buffer = frame.buffer().map_err(|e| e.to_string())?;
-                picture.width = width;
-                picture.height = height;
-                picture.stride = buffer.row_pitch() as usize;
-                picture.pixels.clear();
-                picture.pixels.extend_from_slice(buffer.as_raw_buffer());
-                return Ok(true);
+                Err(Error::Timeout) => return Ok(false),
+                Err(Error::AccessLost) => break,
+                Err(error) => return Err(error.to_string()),
             }
-            Err(Error::Timeout) => return Ok(false),
-            Err(Error::AccessLost) => true,
-            Err(error) => return Err(error.to_string()),
-        };
-        if lost {
-            self.duplication = None;
         }
+        self.duplication = None;
         Ok(false)
     }
 }
@@ -199,7 +204,7 @@ fn run_hardware(
                 continue;
             }
             if !gate() {
-                next = now + interval;
+                next = now + software::RETRY;
                 continue;
             }
             // Keep the beat after a slightly late frame, but never catch up.

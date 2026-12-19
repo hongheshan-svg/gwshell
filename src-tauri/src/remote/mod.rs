@@ -18,6 +18,7 @@ pub mod rendezvous;
 pub mod saving;
 pub mod servers;
 pub mod socks;
+pub mod timer;
 pub mod tunnel;
 pub mod unattended;
 pub mod visitors;

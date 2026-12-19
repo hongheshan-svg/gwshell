@@ -20,7 +20,13 @@ import { Transfers } from './transfers';
 import { CONTROLLING, Outbox } from './outbox';
 import { RemotePicture, supportsHevc } from './picture';
 import type { ViewSetup, ViewWindow } from './windows';
-import { cursorCss, LOCAL_MAC, type RemoteCursor, type RemoteMessage } from './input';
+import {
+  cursorCss,
+  LOCAL_MAC,
+  type PowerAction,
+  type RemoteCursor,
+  type RemoteMessage,
+} from './input';
 
 export interface RemoteDisplay {
   id: number;
@@ -89,6 +95,8 @@ export interface RemoteState {
   /** Share of the host's packets that get lost, in percent. */
   loss: number;
   offers: Offered[];
+  /** When the host goes off, by `performance.now()`; unset if it cannot plan. */
+  powerPlan: { action: PowerAction; at: number } | null | undefined;
   /** Size chosen for a decoder here that could not keep up. */
   slowEdge: number | null;
   /** The computer was told to wake up, and we wait for it. */
@@ -120,6 +128,7 @@ type HostEvent =
   | { t: 'route'; relayed: boolean }
   | { t: 'offer'; entries: Offered[] }
   | { t: 'loss'; permille: number }
+  | { t: 'power_plan'; action: PowerAction | null; left_s: number }
   | { t: 'other' };
 
 /** Pings, one a second, before the connection counts as broken. */
@@ -169,6 +178,7 @@ export class RemoteSession {
     relayed: null,
     loss: 0,
     offers: [],
+    powerPlan: undefined,
     slowEdge: null,
     waking: false,
     recording: null,
@@ -313,6 +323,7 @@ export class RemoteSession {
       hasPicture: false,
       relayed: null,
       loss: 0,
+      powerPlan: undefined,
       locked: false,
     });
     if (typeof VideoDecoder === 'undefined') {
@@ -433,9 +444,18 @@ export class RemoteSession {
     this.send({ t: 'silence', on });
   }
 
-  power(action: 'restart' | 'shutdown') {
+  /** Now, or after so many minutes even if this session is over by then. */
+  power(action: PowerAction, minutes: number) {
+    if (minutes > 0) {
+      this.send({ t: 'power_timer', action, minutes });
+      return;
+    }
     this.restarting = action === 'restart';
     this.send({ t: 'power', action });
+  }
+
+  cancelPower() {
+    this.send({ t: 'power_timer', action: null, minutes: 0 });
   }
 
   /** Without a password, use the saved one. */
@@ -732,6 +752,16 @@ export class RemoteSession {
       this.update({ silent: event.on });
     } else if (event.t === 'route') {
       if (event.relayed !== this.state.relayed) this.update({ relayed: event.relayed });
+    } else if (event.t === 'power_plan') {
+      const { powerPlan: before } = this.state;
+      const { action, left_s: left } = event;
+      // Gone because its time has come, so expect what it does.
+      if (action === null && before && before.at - performance.now() < 2000) {
+        this.restarting = before.action === 'restart';
+      }
+      this.update({
+        powerPlan: action === null ? null : { action, at: performance.now() + left * 1000 },
+      });
     } else if (event.t === 'loss') {
       this.update({ loss: event.permille / 10 });
     } else if (event.t === 'offer') {
