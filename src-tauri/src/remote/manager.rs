@@ -15,8 +15,9 @@ use super::protocol::{
 };
 use super::servers::Servers;
 use super::sound::{self, Incoming};
+use super::terminal::{self, TerminalInput};
 use super::timer::Timer;
-use super::tunnel::{self, TerminalInput};
+use super::tunnel;
 use super::unattended::{self, ServiceState, Setup};
 use super::visitors::{is_temporary, Visitors};
 use super::{host, rendezvous};
@@ -268,7 +269,8 @@ pub struct RemoteManager {
     transfers: Mutex<HashMap<String, mpsc::UnboundedSender<Stop>>>,
     /// What transfers that were paused or failed left behind.
     leftovers: Mutex<HashMap<String, Leftover>>,
-    terminals: Mutex<HashMap<String, mpsc::Sender<TerminalInput>>>,
+    /// By id, with the session each belongs to.
+    terminals: Mutex<HashMap<String, (String, mpsc::Sender<TerminalInput>)>>,
     windows: Mutex<Vec<ViewWindow>>,
     screens: Screens,
     /// When this computer goes off, if a controller has planned it.
@@ -727,6 +729,8 @@ impl RemoteManager {
         for (_, connection) in runtime.controller.take().into_iter().chain(watchers) {
             connection.close(0u32.into(), b"disconnected by host");
         }
+        drop(runtime);
+        terminal::forget();
     }
 
     async fn stop_host(&self) {
@@ -1046,17 +1050,20 @@ impl RemoteManager {
         let current = self.host.lock().controller.clone();
         let reason = current.and_then(|(_, old)| {
             if old.remote_id() == link.connection.remote_id() {
-                Some((old, b"replaced".as_slice()))
+                Some((old, None))
             } else if link.wish.take_over && !link.temporary {
                 // Whoever knows the permanent password is at home here; a
                 // one-time visitor is not.
-                Some((old, link::TAKEN_OVER))
+                Some((old, Some(link::TAKEN_OVER)))
             } else {
                 None
             }
         });
         if let Some((old, reason)) = reason {
-            old.close(0u32.into(), reason);
+            match reason {
+                Some(reason) => old.close(0u32.into(), reason),
+                None => terminal::replace(&old),
+            }
             for _ in 0..30 {
                 if !self.busy.load(Ordering::Acquire) {
                     break;
@@ -1092,7 +1099,7 @@ impl RemoteManager {
             watchers.retain(|(_, old)| {
                 let same = old.remote_id() == connection.remote_id();
                 if same {
-                    old.close(0u32.into(), b"replaced");
+                    terminal::replace(old);
                 }
                 !same
             });
@@ -1218,13 +1225,17 @@ impl RemoteManager {
         if how.relay_only {
             endpoint = self.relay_endpoint(&servers).await?;
         }
-        let host = rendezvous::resolve(&servers, &code).await?;
         let name = device_name();
         let wish = Wish {
             take_over: how.take_over,
             watch: how.watch,
         };
-        let link = link::connect(&endpoint, host.into(), password, &name, wish)
+        let connection = link::keep_trying(|| async {
+            let host = rendezvous::resolve(&servers, &code).await?;
+            link::dial(&endpoint, host.into()).await.map_err(describe)
+        })
+        .await?;
+        let link = link::introduce(&endpoint, connection, password, &name, wish)
             .await
             .map_err(describe)?;
         let Link {
@@ -1542,25 +1553,25 @@ impl RemoteManager {
     /// Open a terminal on the host. `show` gets its output, and an empty
     /// piece when it has ended.
     pub async fn open_terminal(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         terminal: String,
         cols: u16,
         rows: u16,
         show: impl Fn(Vec<u8>) -> bool + Send + Sync + 'static,
     ) -> Result<(), String> {
-        let connection = self.connection(id)?;
-        let (tx, rx) = bulk::open_terminal(&connection, cols, rows).await?;
-        let input = tunnel::drive_terminal(tx, rx, show);
+        let (manager, session) = (self.clone(), id.to_string());
+        let reach = move || manager.connection(&session).ok();
+        let input = terminal::run(reach, (cols, rows), show).await?;
         let mut terminals = self.terminals.lock();
-        terminals.retain(|_, open| !open.is_closed());
-        terminals.insert(terminal, input);
+        terminals.retain(|_, (_, open)| !open.is_closed());
+        terminals.insert(terminal, (id.to_string(), input));
         Ok(())
     }
 
     pub async fn terminal_input(&self, terminal: &str, input: TerminalInput) -> Result<(), String> {
-        let sender = self.terminals.lock().get(terminal).cloned();
-        let sender = sender.ok_or("not connected")?;
+        let open = self.terminals.lock().get(terminal).cloned();
+        let (_, sender) = open.ok_or("not connected")?;
         tokio::time::timeout(Duration::from_secs(30), sender.send(input))
             .await
             .map_err(|_| "the terminal does not respond")?
@@ -1681,9 +1692,18 @@ impl RemoteManager {
         bulk::delete(&self.connection(id)?, path).await
     }
 
-    pub fn disconnect(&self, id: &str) {
+    /// With `coming_back`, only to connect again: terminals wait for that.
+    pub fn disconnect(&self, id: &str, coming_back: bool) {
+        if !coming_back {
+            self.terminals.lock().retain(|_, (of, _)| of != id);
+        }
         if let Some(controller) = self.controllers.lock().remove(id) {
-            controller.connection.close(0u32.into(), b"closed by user");
+            let reason = if coming_back {
+                link::COMING_BACK
+            } else {
+                b"closed by user"
+            };
+            controller.connection.close(0u32.into(), reason);
         }
     }
 

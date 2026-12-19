@@ -20,6 +20,7 @@ pub mod saving;
 pub mod servers;
 pub mod socks;
 pub mod sound;
+pub mod terminal;
 pub mod timer;
 pub mod tunnel;
 pub mod unattended;

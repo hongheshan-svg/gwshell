@@ -2,8 +2,9 @@
 //! large one never holds up input or video.
 
 use super::clipboard::{Clip, ClipboardInbox, Image};
+use super::link;
 use super::protocol::{read_message, write_message, ClipboardFile};
-use super::tunnel;
+use super::{terminal, tunnel};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -106,10 +107,17 @@ enum Request {
         host: String,
         port: u16,
     },
-    /// From `Ready` on, the stream is the terminal.
+    /// From `Ready` on, the stream is the terminal. `Ready` says where in its
+    /// output that starts.
     Terminal {
         cols: u16,
         rows: u16,
+        /// What the controller calls it.
+        #[serde(default)]
+        key: Option<String>,
+        /// Return to it, having seen this much of its output.
+        #[serde(default)]
+        seen: Option<u64>,
     },
 }
 
@@ -151,11 +159,23 @@ async fn idle<T, E: ToString>(
         .map_err(|e| e.to_string())
 }
 
+impl Request {
+    /// People wait for what a terminal or tunnel carries, unlike for files.
+    fn priority(&self) -> i32 {
+        match self {
+            Self::Terminal { .. } => link::PICTURES,
+            Self::Connect { .. } => link::TUNNELS,
+            _ => 0,
+        }
+    }
+}
+
 async fn open(
     connection: &Connection,
     request: &Request,
 ) -> Result<(SendStream, RecvStream), String> {
     let (mut tx, rx) = idle(connection.open_bi()).await?;
+    link::first(&tx, request.priority());
     idle(write_message(&mut tx, request)).await?;
     Ok((tx, rx))
 }
@@ -520,7 +540,7 @@ pub async fn serve(
         let connection = connection.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let work = answer(&mut tx, &mut rx, rights, clipboard);
+            let work = answer(&connection, &mut tx, &mut rx, rights, clipboard);
             let result = tokio::select! {
                 result = work => result,
                 _ = connection.closed() => return,
@@ -533,13 +553,32 @@ pub async fn serve(
     }
 }
 
+/// The version in `Ready` of a terminal that outlasts a broken connection.
+const KEPT: &str = "kept";
+
+async fn attend(
+    opened: terminal::Attached,
+    tx: &mut SendStream,
+    rx: &mut RecvStream,
+) -> Result<(), String> {
+    let ready = Reply::Ready {
+        size: opened.from,
+        version: KEPT.into(),
+    };
+    idle(write_message(tx, &ready)).await?;
+    opened.run(tx, rx).await;
+    Ok(())
+}
+
 async fn answer(
+    connection: &Connection,
     tx: &mut SendStream,
     rx: &mut RecvStream,
     rights: Rights,
     clipboard: Option<ClipboardInbox>,
 ) -> Result<(), String> {
     let request: Request = idle(read_message(rx, MAX_REQUEST_LEN)).await?;
+    link::first(tx, request.priority());
     match request {
         Request::ClipboardImage => {}
         Request::Connect { .. } | Request::Terminal { .. } if !rights.shell => {
@@ -556,19 +595,21 @@ async fn answer(
             tunnel::splice(tx, rx, stream).await;
             Ok(())
         }
-        Request::Terminal { cols, rows } => {
-            let shell = tokio::task::spawn_blocking(move || {
+        Request::Terminal {
+            cols,
+            rows,
+            key,
+            seen,
+        } => {
+            let command = || {
                 let mut command = crate::pty::shell_command(None, "UTF-8");
                 if let Some(home) = dirs::home_dir() {
                     command.cwd(home);
                 }
-                tunnel::Shell::start(command, cols, rows)
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            idle(write_message(tx, &Reply::ready(0))).await?;
-            shell.attach(tx, rx).await;
-            Ok(())
+                command
+            };
+            let opened = terminal::open(connection, key, seen, (cols, rows), command).await?;
+            attend(opened, tx, rx).await
         }
         Request::ClipboardImage => {
             let Some(clipboard) = clipboard else {
@@ -695,12 +736,61 @@ pub async fn connect_port(
     open_tunnel(connection, Request::Connect { host, port }).await
 }
 
+pub struct Terminal {
+    pub tx: SendStream,
+    pub rx: RecvStream,
+    /// Where its output continues.
+    pub from: u64,
+    /// It outlasts a broken connection.
+    pub kept: bool,
+}
+
+/// Start a terminal, or return to one after having `seen` so much of it.
 pub async fn open_terminal(
     connection: &Connection,
-    cols: u16,
-    rows: u16,
-) -> Result<(SendStream, RecvStream), String> {
-    open_tunnel(connection, Request::Terminal { cols, rows }).await
+    key: &str,
+    seen: Option<u64>,
+    (cols, rows): (u16, u16),
+) -> Result<Terminal, String> {
+    let request = Request::Terminal {
+        cols,
+        rows,
+        key: Some(key.into()),
+        seen,
+    };
+    let (tx, mut rx) = open(connection, &request).await?;
+    match reply(&mut rx).await? {
+        Reply::Ready { size, version } => Ok(Terminal {
+            tx,
+            rx,
+            from: size,
+            kept: version == KEPT,
+        }),
+        _ => Err("unexpected reply".into()),
+    }
+}
+
+/// Like `answer`, with a program of the test's choice.
+#[cfg(all(test, unix))]
+pub async fn answer_terminal(
+    connection: &Connection,
+    tx: &mut SendStream,
+    rx: &mut RecvStream,
+    command: fn() -> portable_pty::CommandBuilder,
+) -> Result<(), String> {
+    let Request::Terminal {
+        cols,
+        rows,
+        key,
+        seen,
+    } = idle(read_message(rx, MAX_REQUEST_LEN)).await?
+    else {
+        return Err("unexpected request".into());
+    };
+    match terminal::open(connection, key, seen, (cols, rows), command).await {
+        Ok(opened) => attend(opened, tx, rx).await,
+        Err(message) => idle(write_message(tx, &Reply::Failed { message })).await,
+    }
 }
 
 pub async fn send_image(connection: &Connection, image: Image) -> Result<(), String> {

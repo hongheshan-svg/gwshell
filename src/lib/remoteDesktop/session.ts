@@ -63,6 +63,8 @@ export interface RemoteState {
   status: 'connecting' | 'asking' | 'connected' | 'closed' | 'failed';
   /** Getting a broken connection back: which attempt this is; 0 if not. */
   retry: number;
+  /** No answer for some seconds, but the connection may come back. */
+  stalled: boolean;
   error: string | null;
   notice: string | null;
   peerName: string;
@@ -145,6 +147,8 @@ type HostEvent =
 
 /** Pings, one a second, before the connection counts as broken. */
 const MAX_UNANSWERED = 12;
+/** And before the user is told why nothing moves. */
+const STALLED_AFTER = 3;
 /** From here on it is no longer pleasant. */
 const WEAK_RTT_MS = 150;
 const WEAK_LOSS_PERCENT = 5;
@@ -166,6 +170,7 @@ export class RemoteSession {
   state: RemoteState = {
     status: 'connecting',
     retry: 0,
+    stalled: false,
     error: null,
     notice: null,
     peerName: '',
@@ -252,6 +257,7 @@ export class RemoteSession {
     );
     this.state.prefs = parsePrefs(localStorage.getItem(prefsKey(sessionId)));
     this.audio.setVolume(this.state.prefs.volume);
+    window.addEventListener('online', this.hurry);
   }
 
   subscribe = (notify: () => void) => {
@@ -317,14 +323,19 @@ export class RemoteSession {
     if (waking && this.state.retry > 0) {
       invoke('remote_wake', { addresses: this.wakeAddresses() }).catch(() => {});
     }
-    this.teardown();
+    this.teardown(true);
     this.update({ status: 'connecting', retry: this.state.retry + 1, hasPicture: false });
     this.retryTimer = setTimeout(() => void this.open(), delay);
     return true;
   }
 
+  /** The network is back, so there is no point in waiting for the next try. */
+  private readonly hurry = () => {
+    if (this.retryTimer) void this.open();
+  };
+
   private async open(): Promise<void> {
-    this.teardown();
+    this.teardown(this.state.retry > 0);
     const generation = this.generation;
     const current = () => generation === this.generation;
     this.reason = null;
@@ -335,6 +346,7 @@ export class RemoteSession {
       notice: null,
       hasPicture: false,
       relayed: null,
+      stalled: false,
       loss: 0,
       powerPlan: undefined,
       locked: false,
@@ -827,6 +839,7 @@ export class RemoteSession {
     } else if (event.t === 'pong') {
       const rttMs = Math.max(0, performance.now() - event.sent_us / 1000);
       this.unanswered = 0;
+      if (this.state.stalled) this.update({ stalled: false });
       this.rtts.count += 1;
       this.rtts.sum += rttMs;
       const rttAverage = this.rtts.sum / this.rtts.count;
@@ -897,10 +910,12 @@ export class RemoteSession {
       this.handleExit(true);
       return;
     }
+    if (this.unanswered > STALLED_AFTER && !this.state.stalled) this.update({ stalled: true });
     this.send({ t: 'ping', sent_us: Math.round(performance.now() * 1000) });
   }
 
-  private teardown() {
+  /** `comingBack`: terminals on the host wait for the next connection. */
+  private teardown(comingBack = false) {
     this.generation += 1;
     this.unlisten.forEach((off) => off());
     this.unlisten = [];
@@ -915,7 +930,7 @@ export class RemoteSession {
     this.audio.close();
     this.outbox.clear();
     this.onConnected(false);
-    invoke('remote_disconnect', { tabId: this.tabId }).catch(() => {});
+    invoke('remote_disconnect', { tabId: this.tabId, comingBack }).catch(() => {});
   }
 
   /** Stop trying to get a broken connection back. */
@@ -928,6 +943,7 @@ export class RemoteSession {
   close() {
     this.teardown();
     this.closeWindows(false);
+    window.removeEventListener('online', this.hurry);
     this.subscribers.clear();
   }
 }
