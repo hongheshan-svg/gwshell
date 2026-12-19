@@ -61,6 +61,8 @@ ring = "0.17"
 # PAKE so the access password never crosses the wire.
 iroh = "1.7"
 iroh-dns = "1.7"
+# The reference Opus codec translated to Rust, so it needs no C tools.
+unsafe-libopus = "0.1.3"
 auto-launch = "0.6"
 netdev = "0.48"
 # The only release on the fixed curve25519-dalek (RUSTSEC-2026-0620); the

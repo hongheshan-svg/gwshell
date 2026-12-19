@@ -90,7 +90,7 @@ impl Servers {
     }
 
     pub fn endpoint(&self) -> Result<Builder, String> {
-        let mut builder = Endpoint::builder(presets::N0);
+        let mut builder = Endpoint::builder(presets::N0).transport_config(super::link::transport());
         if let Some(proxy) = self.http_proxy()? {
             builder = builder.proxy_url(proxy);
         }

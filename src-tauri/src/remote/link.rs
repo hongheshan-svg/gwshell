@@ -6,9 +6,10 @@ use super::protocol::{
     MAX_VIDEO_LEN,
 };
 use super::visitors::is_temporary;
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -259,19 +260,47 @@ pub fn is_relayed(connection: &Connection) -> bool {
         .any(|path| path.is_selected() && path.is_relay())
 }
 
-/// Send one encoded frame on a stream of its own.
+/// 100 ms of sound, sent twice. What waits longer on this side is too old to
+/// be heard.
+const WAITING_SOUND: usize = 20 * 2 * 130;
+
+pub fn transport() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .congestion_controller_factory(Arc::new(super::pace::PaceFactory))
+        .datagram_send_buffer_size(WAITING_SOUND)
+        // Packets that overtake each other are not lost.
+        .packet_threshold(30)
+        .time_threshold(1.25)
+        .build()
+}
+
+/// How many bytes the line takes before they have to wait on this side.
+pub fn room(connection: &Connection) -> u64 {
+    connection
+        .paths()
+        .iter()
+        .find(|path| path.is_selected())
+        .map_or(u64::MAX, |path| path.stats().cwnd)
+}
+
+/// Send one encoded frame on a stream of its own. What it returns resolves
+/// once the other side has all of it.
 pub async fn send_frame(
     connection: &Connection,
     header: &VideoHeader,
     payload: &[u8],
-) -> Result<(), String> {
+) -> Result<impl Future<Output = ()> + Send + 'static, String> {
     let mut stream = connection.open_uni().await.map_err(|e| e.to_string())?;
     stream
         .write_all(&header.encode())
         .await
         .map_err(|e| e.to_string())?;
     stream.write_all(payload).await.map_err(|e| e.to_string())?;
-    stream.finish().map_err(|e| e.to_string())
+    stream.finish().map_err(|e| e.to_string())?;
+    let arrived = stream.stopped();
+    Ok(async move {
+        let _ = arrived.await;
+    })
 }
 
 /// Receive the next frame, header included, exactly as the WebView expects it.
@@ -291,13 +320,13 @@ pub mod tests {
     use super::*;
     use iroh::endpoint::presets;
     use iroh::{RelayMode, TransportAddr};
-    use std::sync::Arc;
 
     /// Offline endpoint: no relay, no address lookup, so tests stay local.
     async fn local_endpoint() -> Endpoint {
         Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .alpns(vec![ALPN.to_vec()])
+            .transport_config(transport())
             .bind()
             .await
             .unwrap()
@@ -393,7 +422,7 @@ pub mod tests {
             send_frame(&host.connection, &header, &payload),
             receive_frame(&controller.connection)
         );
-        sent.unwrap();
+        drop(sent.unwrap());
         let frame = frame.unwrap();
         assert_eq!(VideoHeader::decode(&frame).unwrap(), header);
         assert_eq!(&frame[VideoHeader::LEN..], &payload[..]);
@@ -453,9 +482,11 @@ pub mod tests {
                         width: 3840,
                         height: 2160,
                     };
-                    send_frame(&connection, &header, &vec![7; len])
-                        .await
-                        .unwrap();
+                    drop(
+                        send_frame(&connection, &header, &vec![7; len])
+                            .await
+                            .unwrap(),
+                    );
                 }
             });
             let mut times = Vec::new();
@@ -471,6 +502,48 @@ pub mod tests {
                 times[150], times[297]
             );
         }
+    }
+
+    /// Run by hand, like `pictures_over_this_line`. With `OTHER` set, an
+    /// ordinary download uses the line as well.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "measures for some seconds"]
+    async fn files_over_this_line() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let other = Arc::new(AtomicUsize::new(0));
+        if std::env::var_os("OTHER").is_some() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut download =
+                std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let other = other.clone();
+            std::thread::spawn(move || {
+                let mut upload = listener.accept().unwrap().0;
+                while upload.write_all(&[1; 1 << 16]).is_ok() {}
+            });
+            std::thread::spawn(move || {
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(got @ 1..) = download.read(&mut buffer) {
+                    other.fetch_add(got, Ordering::Relaxed);
+                }
+            });
+        }
+        let (controller, host, _endpoints) = connected_pair().await;
+        let began = std::time::Instant::now();
+        let sender = tokio::spawn(async move {
+            let mut stream = host.connection.open_uni().await.unwrap();
+            while stream.write_all(&[1; 1 << 16]).await.is_ok() {}
+        });
+        let mut stream = controller.connection.accept_uni().await.unwrap();
+        let (mut got, mut buffer) = (0, vec![0; 1 << 16]);
+        while began.elapsed() < Duration::from_secs(10) {
+            let next = timeout(Duration::from_secs(1), stream.read(&mut buffer));
+            got += next.await.map_or(0, |n| n.unwrap().unwrap_or(0));
+        }
+        sender.abort();
+        let mbit = |bytes: usize| bytes as f64 * 8.0 / 10e6;
+        let other = mbit(other.load(Ordering::Relaxed));
+        println!("files {:.1} Mbit/s, another download {other:.1}", mbit(got));
     }
 
     /// Run by hand: what the public relays cost when no direct path exists.
@@ -517,9 +590,11 @@ pub mod tests {
                         width: 1920,
                         height: 1080,
                     };
-                    send_frame(&connection, &header, &vec![7; len])
-                        .await
-                        .unwrap();
+                    drop(
+                        send_frame(&connection, &header, &vec![7; len])
+                            .await
+                            .unwrap(),
+                    );
                 }
             });
             let mut times = Vec::new();
