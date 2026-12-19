@@ -84,7 +84,7 @@ jobs:
         working-directory: src-tauri
         run: |
           pulseaudio --start --exit-idle-time=-1 || true
-          env -u WAYLAND_DISPLAY xvfb-run -a -s '-screen 0 1920x1080x24' \
+          env -u WAYLAND_DISPLAY xvfb-run -a -s '-screen 0 1920x1080x24 -noreset' \
             cargo test --lib live_host -- --ignored --nocapture --test-threads=1
 
   package:
