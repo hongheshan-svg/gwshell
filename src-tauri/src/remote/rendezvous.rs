@@ -78,8 +78,8 @@ async fn request(
     body: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     let mut client = reqwest::Client::builder().timeout(LOOKUP_TIMEOUT);
-    if !servers.proxy.is_empty() {
-        let proxy = reqwest::Proxy::all(&servers.proxy).map_err(|_| "bad_proxy_address")?;
+    if let Some(proxy) = servers.http_proxy()? {
+        let proxy = reqwest::Proxy::all(proxy).map_err(|_| "bad_proxy_address")?;
         client = client.proxy(proxy);
     }
     let client = client.build().map_err(|e| e.to_string())?;
@@ -283,7 +283,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs internet access"]
     async fn a_published_code_connects_two_machines() {
-        meet(Servers::default()).await;
+        meet(Servers::default(), false).await;
     }
 
     #[tokio::test]
@@ -294,14 +294,38 @@ mod tests {
             proxy,
             ..Default::default()
         };
-        meet(servers).await;
+        meet(servers, false).await;
         let targets = targets.lock();
         println!("through the proxy: {targets:?}");
         assert!(targets.iter().any(|t| t.contains("dns.iroh")));
         assert!(targets.iter().any(|t| t.contains("relay")));
     }
 
-    async fn meet(servers: Servers) {
+    #[tokio::test]
+    #[ignore = "needs internet access"]
+    async fn a_direct_path_can_be_avoided() {
+        meet(Servers::default(), true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs internet access"]
+    async fn a_code_looked_up_too_early_is_found_once_published() {
+        let servers = Servers::default();
+        let code = new_code().unwrap();
+        for _ in 0..3 {
+            assert!(resolve(&servers, &code).await.is_err());
+        }
+        let host = SecretKey::from_bytes(&[7; 32]).public();
+        publish(&servers, host, &code).await.unwrap();
+        let started = std::time::Instant::now();
+        while resolve(&servers, &code).await != Ok(host) {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        println!("found after {:?}", started.elapsed());
+    }
+
+    async fn meet(servers: Servers, relay_only: bool) {
         use crate::remote::link;
         use crate::remote::protocol::ALPN;
 
@@ -318,20 +342,33 @@ mod tests {
         let code = new_code().unwrap();
         publish(&servers, host.id(), &code).await.unwrap();
 
-        let controller = servers.endpoint().unwrap().bind().await.unwrap();
+        let mut controller = servers.endpoint().unwrap();
+        if relay_only {
+            controller = controller.clear_ip_transports();
+        }
+        let controller = controller.bind().await.unwrap();
         let found = resolve(&servers, &code).await.unwrap();
         assert_eq!(found, host.id());
         let limiter = Default::default();
         let started = std::time::Instant::now();
         let (connected, accepted) = tokio::join!(
-            link::connect(&controller, found.into(), "pw", "controller"),
+            link::connect(
+                &controller,
+                found.into(),
+                "pw",
+                "controller",
+                Default::default()
+            ),
             async {
                 let connection = host.accept().await.unwrap().await.unwrap();
                 link::accept(&host, connection, |_, _| "pw".into(), "host", &limiter).await
             }
         );
         println!("connected in {:?}", started.elapsed());
-        connected.unwrap();
+        let connected = connected.unwrap();
         accepted.unwrap();
+        if relay_only {
+            assert!(link::is_relayed(&connected.connection));
+        }
     }
 }

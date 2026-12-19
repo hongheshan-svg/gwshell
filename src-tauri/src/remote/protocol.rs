@@ -5,6 +5,7 @@
 //! the one before, so they are still read in order; separate streams give frame
 //! boundaries for free and keep video from blocking control messages.
 
+use super::bulk::Entry;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -45,6 +46,12 @@ pub enum Handshake {
         /// Which password it is for: a one-time one, or the permanent one.
         #[serde(default)]
         temporary: bool,
+        /// End the session of whoever controls the host now.
+        #[serde(default)]
+        take_over: bool,
+        /// Only look, next to whoever controls the host.
+        #[serde(default)]
+        watch: bool,
     },
     /// Host to controller.
     Challenge {
@@ -250,6 +257,9 @@ pub enum Control {
         /// Drawing on the screens is possible.
         #[serde(default)]
         notes: bool,
+        /// This session can only look.
+        #[serde(default)]
+        watching: bool,
     },
     Error {
         message: String,
@@ -281,6 +291,14 @@ pub enum Control {
     },
     Pong {
         sent_us: u64,
+    },
+    /// The user there has picked these for the controller to fetch.
+    Offer {
+        entries: Vec<Entry>,
+    },
+    /// Packets of the host that got lost lately, in thousandths.
+    Loss {
+        permille: u16,
     },
     /// From a newer version. Ignoring it beats ending the session.
     #[serde(other)]

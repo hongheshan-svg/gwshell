@@ -40,7 +40,7 @@
       // stopPropagation() (swallowing the click) and fire a non-existent IPC call,
       // making the button appear completely dead.
       // Only genuine window-plugin actions are handled here; `exit` goes
-      // through `quit_app` so Rust runs `shutdown_cleanup` before exiting.
+      // through `close_main_window`, as Rust decides between hiding and quitting.
       var GW_WINDOW_ACTIONS = { minimize: 1, toggle_maximize: 1 };
       document.addEventListener(
         'click',

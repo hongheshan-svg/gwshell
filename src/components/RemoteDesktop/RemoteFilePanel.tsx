@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
-import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import {
   ArrowUp,
   Download,
   File,
   Folder,
+  FolderOpen,
   FolderPlus,
   FolderUp,
+  History,
   Pause,
   Pencil,
   Play,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import { formatSize } from '../../lib/sftpUtils';
 import type { RemoteSession } from '../../lib/remoteDesktop/session';
+import { RemoteHistory } from './RemoteHistory';
 import { freeName, type Conflict, type Transfer } from '../../lib/remoteDesktop/transfers';
 
 interface Entry {
@@ -41,16 +43,19 @@ const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 export const RemoteFilePanel: React.FC<{
   session: RemoteSession;
   tabId: string;
-  isActive: boolean;
+  /** Files from a drag, to go into the folder shown. */
+  dropped: string[];
+  onDropTaken: () => void;
   /** Asks first; resolves to whether the user agreed. */
   ask: (title: string, message: string) => Promise<boolean>;
   onClose: () => void;
-}> = ({ session, tabId, isActive, ask, onClose }) => {
+}> = ({ session, tabId, dropped, onDropTaken, ask, onClose }) => {
   const { t } = useTranslation();
   const { transfers } = session;
   const list = useSyncExternalStore(transfers.subscribe, transfers.snapshot);
   const [listing, setListing] = useState<Listing | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [past, setPast] = useState(false);
   const [renaming, setRenaming] = useState<{ path: string; name: string } | null>(null);
   /** Local paths waiting for an answer, as some names are taken. */
   const [pending, setPending] = useState<{
@@ -59,7 +64,6 @@ export const RemoteFilePanel: React.FC<{
     taken: string[];
   } | null>(null);
   const request = useRef(0);
-  const panelRef = useRef<HTMLElement>(null);
 
   const errorText = (e: string) => {
     if (e === 'files_disabled') return t('remote_files_disabled');
@@ -93,6 +97,10 @@ export const RemoteFilePanel: React.FC<{
     if (directory) session.lastFolder = directory;
   }, [directory, session]);
 
+  const count = (...of: Transfer['status'][]) => list.filter((x) => of.includes(x.status)).length;
+  const active = count('waiting', 'running');
+  const stopped = count('paused', 'failed');
+  const finished = count('finished');
   const uploaded = list.filter((x) => x.upload && x.status === 'finished').length;
   useEffect(() => {
     if (uploaded > 0) void browse(session.lastFolder);
@@ -124,20 +132,10 @@ export const RemoteFilePanel: React.FC<{
   });
 
   useEffect(() => {
-    if (!isActive) return;
-    const off = getCurrentWebview().onDragDropEvent((event) => {
-      if (event.payload.type !== 'drop') return;
-      const rect = panelRef.current?.getBoundingClientRect();
-      const { x, y } = event.payload.position.toLogical(window.devicePixelRatio);
-      // The SFTP panel listens too, so only take what lands here.
-      if (rect && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
-        void uploadRef.current(event.payload.paths);
-      }
-    });
-    return () => {
-      void off.then((unlisten) => unlisten());
-    };
-  }, [isActive]);
+    if (dropped.length === 0 || !directory) return;
+    onDropTaken();
+    void uploadRef.current(dropped);
+  }, [dropped, directory, onDropTaken]);
 
   const pickUploads = async (folder: boolean) => {
     const picked = await open({ multiple: true, directory: folder });
@@ -193,6 +191,9 @@ export const RemoteFilePanel: React.FC<{
     await change(() => invoke('remote_file_delete', { tabId, path: entry.path }));
   };
 
+  const reveal = (path: string) =>
+    void invoke('remote_reveal', { path }).catch((e) => setError(String(e)));
+
   const stateText = (x: Transfer) => {
     if (x.status === 'finished') return t('remote_files_done');
     if (x.status === 'failed') return errorText(x.error ?? '');
@@ -210,7 +211,7 @@ export const RemoteFilePanel: React.FC<{
   };
 
   return (
-    <aside ref={panelRef} className="remote-files" aria-label={t('remote_files')}>
+    <aside className="remote-files" aria-label={t('remote_files')}>
       <header>
         <button
           type="button"
@@ -252,6 +253,14 @@ export const RemoteFilePanel: React.FC<{
           <FolderPlus size={14} />
         </button>
         <span title={directory}>{directory}</span>
+        <button
+          type="button"
+          aria-pressed={past}
+          onClick={() => setPast(!past)}
+          title={t('remote_history')}
+        >
+          <History size={14} />
+        </button>
         <button type="button" onClick={onClose} title={t('common.dismiss')}>
           <X size={14} />
         </button>
@@ -283,7 +292,8 @@ export const RemoteFilePanel: React.FC<{
           </button>
         </div>
       )}
-      <ul>
+      {past && <RemoteHistory history={session.history} onReveal={reveal} />}
+      <ul hidden={past}>
         {listing?.entries.map((entry) => (
           <li key={entry.path}>
             {renaming?.path === entry.path ? (
@@ -358,6 +368,15 @@ export const RemoteFilePanel: React.FC<{
                   <Play size={12} />
                 </button>
               )}
+              {x.status === 'finished' && x.savedTo && (
+                <button
+                  type="button"
+                  title={t('remote_files_reveal')}
+                  onClick={() => x.savedTo && reveal(x.savedTo)}
+                >
+                  <FolderOpen size={12} />
+                </button>
+              )}
               <button
                 type="button"
                 title={t(x.status === 'finished' ? 'common.dismiss' : 'remote_cancel')}
@@ -367,11 +386,23 @@ export const RemoteFilePanel: React.FC<{
               </button>
             </li>
           ))}
-          {uploaded + list.filter((x) => !x.upload && x.status === 'finished').length > 1 && (
+          {(active > 1 || stopped > 1 || finished > 1) && (
             <li>
-              <button type="button" onClick={() => transfers.clearFinished()}>
-                {t('remote_files_clear')}
-              </button>
+              {active > 1 && (
+                <button type="button" onClick={() => transfers.pauseAll()}>
+                  {t('remote_files_pause_all')}
+                </button>
+              )}
+              {stopped > 1 && (
+                <button type="button" onClick={() => transfers.resumeAll()}>
+                  {t('remote_files_resume_all')}
+                </button>
+              )}
+              {finished > 1 && (
+                <button type="button" onClick={() => transfers.clearFinished()}>
+                  {t('remote_files_clear')}
+                </button>
+              )}
             </li>
           )}
         </ul>

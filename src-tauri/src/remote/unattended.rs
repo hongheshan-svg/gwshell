@@ -23,6 +23,8 @@ pub struct Setup {
     pub servers: Servers,
     #[serde(default)]
     pub keep_awake: bool,
+    #[serde(default)]
+    pub lock_at_end: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -32,6 +34,8 @@ pub struct ServiceState {
     pub running: bool,
     /// Installed by another version of the app.
     pub outdated: bool,
+    /// Somebody controls this computer through it.
+    pub controlled: bool,
 }
 
 #[cfg(windows)]
@@ -63,6 +67,7 @@ mod service {
     use crate::remote::host::UNATTENDED;
     use crate::remote::manager::RemoteManager;
     use std::ffi::{OsStr, OsString};
+    use std::io::Write;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -85,15 +90,11 @@ mod service {
     };
     use windows::Win32::Storage::FileSystem::CreateDirectoryW;
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Threading::{
-        CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-        TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+        CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+        TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION,
+        PROCESS_SYNCHRONIZE, STARTUPINFOW,
     };
     use windows::Win32::UI::Shell::{
         FOLDERID_ProgramFiles, SHGetKnownFolderPath, ShellExecuteExW, KF_FLAG_DEFAULT,
@@ -117,6 +118,9 @@ mod service {
     const ARG_SERVICE: &str = "--remote-service";
     const ARG_HOST: &str = "--remote-service-host";
     const NO_SESSION: u32 = u32::MAX;
+    /// There while somebody controls this computer. Everyone may see it, but
+    /// only administrators can make or remove it.
+    const CONTROLLED: &str = "controlled";
 
     fn text(error: impl std::fmt::Display) -> String {
         error.to_string()
@@ -229,6 +233,8 @@ mod service {
                 .is_ok_and(|status| status.current_state == Phase::Running);
             let version =
                 home().and_then(|h| std::fs::read_to_string(h.join("version")).map_err(text));
+            // It stays behind if the service was stopped in the middle.
+            state.controlled = state.running && home().is_ok_and(|h| h.join(CONTROLLED).exists());
             state.outdated = version.as_deref() != Ok(env!("CARGO_PKG_VERSION"));
         }
         state
@@ -411,7 +417,9 @@ mod service {
             [ARG_REMOVE] => remove(),
             [ARG_UNINSTALL] => elevated_remove(),
             [ARG_SERVICE] => service_dispatcher::start(NAME, ffi_service_main).map_err(text),
-            [ARG_HOST] => serve(),
+            [ARG_HOST, service] => end_with(service)
+                .and_then(|()| serve())
+                .inspect_err(|error| log(&format!("host failed: {error}"))),
             _ => return false,
         };
         if let Err(error) = result {
@@ -465,7 +473,11 @@ mod service {
 
     impl HostProcess {
         fn start(session: u32) -> Result<Self, String> {
-            let command = format!("\"{}\" {ARG_HOST}", program()?.display());
+            let command = format!(
+                "\"{}\" {ARG_HOST} {}",
+                program()?.display(),
+                std::process::id()
+            );
             let mut command = wide(command);
             let mut desktop = wide("winsta0\\default");
             // SAFETY: every handle opened here is closed here, except for the
@@ -538,27 +550,44 @@ mod service {
         }
     }
 
-    /// Should the service itself die, the host must not live on. The job is
-    /// left open on purpose: Windows closes it together with this process.
-    fn tie_children_to_this_process() -> windows::core::Result<()> {
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: `limits` has the size and type this information class needs.
-        unsafe {
-            let job = CreateJobObjectW(None, PCWSTR::null())?;
-            SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            )?;
-            AssignProcessToJobObject(job, GetCurrentProcess())
+    /// Should the service itself die, the host must not live on. A job object
+    /// cannot see to that: its processes all have to be in one session.
+    fn end_with(service: &str) -> Result<(), String> {
+        let id = service.parse().map_err(text)?;
+        // SAFETY: the handle stays open for as long as this process lives.
+        let service = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, id) }.map_err(text)?;
+        let service = service.0 as isize;
+        std::thread::spawn(move || {
+            // SAFETY: as above.
+            unsafe { WaitForSingleObject(HANDLE(service as *mut _), INFINITE) };
+            std::process::exit(0);
+        });
+        Ok(())
+    }
+
+    /// Nobody sees what the service prints. Holds no secrets.
+    fn log(line: &str) {
+        let Ok(path) = log_file() else { return };
+        let options = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path);
+        if let Ok(mut file) = options {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |t| t.as_secs());
+            let _ = writeln!(file, "{time} {line}");
         }
+    }
+
+    fn log_file() -> Result<PathBuf, String> {
+        Ok(private_dir()?.join("log.txt"))
     }
 
     /// Keep one host running in the session that owns the screen.
     fn supervise(stopped: &mpsc::Receiver<()>) {
-        let _ = tie_children_to_this_process();
+        let _ = log_file().map(std::fs::remove_file);
+        let mut failure = String::new();
         let mut host: Option<HostProcess> = None;
         let mut next_start = Instant::now();
         loop {
@@ -566,7 +595,18 @@ mod service {
             let session = unsafe { WTSGetActiveConsoleSessionId() };
             host = host.filter(|h| h.session == session && h.running());
             if host.is_none() && session != NO_SESSION && Instant::now() >= next_start {
-                host = HostProcess::start(session).ok();
+                match HostProcess::start(session) {
+                    Ok(started) => {
+                        log(&format!("host started in session {session}"));
+                        host = Some(started);
+                    }
+                    // Once is enough: it is tried every few seconds.
+                    Err(error) if error != failure => {
+                        log(&format!("host not started in session {session}: {error}"));
+                        failure = error;
+                    }
+                    Err(_) => {}
+                }
                 next_start = Instant::now() + Duration::from_secs(3);
             }
             match stopped.recv_timeout(Duration::from_secs(1)) {
@@ -591,6 +631,21 @@ mod service {
         Ok(iroh::SecretKey::from_bytes(&bytes))
     }
 
+    fn mark_controlled(on: bool) {
+        let Ok(mark) = home().map(|h| h.join(CONTROLLED)) else {
+            return;
+        };
+        let result = if on {
+            std::fs::write(mark, "")
+        } else {
+            std::fs::remove_file(mark)
+        };
+        match result {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => log(&format!("mark: {e}")),
+            _ => {}
+        }
+    }
+
     fn serve() -> Result<(), String> {
         // Anyone else who starts this fails here: they cannot read the folder.
         let setup: Setup = serde_json::from_slice(&read_sealed("setup")?).map_err(text)?;
@@ -602,7 +657,11 @@ mod service {
             .map_err(text)?;
         runtime.block_on(async {
             let manager = Arc::new(RemoteManager::default());
-            manager.host_unattended(setup, identity).await?;
+            mark_controlled(false);
+            manager
+                .host_unattended(setup, identity, log, mark_controlled)
+                .await?;
+            log("host ready");
             std::future::pending::<Result<(), String>>().await
         })
     }
@@ -631,6 +690,7 @@ mod service {
         async fn controls_the_lock_screen() {
             let program = PathBuf::from(std::env::var("GWSHELL_EXE").unwrap());
             let setup = Setup {
+                lock_at_end: false,
                 code: rendezvous::new_code().unwrap(),
                 password: uuid::Uuid::new_v4().to_string(),
                 ..Default::default()
@@ -648,13 +708,22 @@ mod service {
             let mut session = loop {
                 let attempt = async {
                     let host = rendezvous::resolve(&setup.servers, &setup.code).await?;
-                    link::connect(&endpoint, host.into(), &setup.password, "test")
-                        .await
-                        .map_err(|e| format!("{e:?}"))
+                    link::connect(
+                        &endpoint,
+                        host.into(),
+                        &setup.password,
+                        "test",
+                        Default::default(),
+                    )
+                    .await
+                    .map_err(|e| format!("{e:?}"))
                 };
                 match attempt.await {
                     Ok(session) => break session,
-                    Err(error) if Instant::now() > deadline => panic!("{error}"),
+                    Err(error) if Instant::now() > deadline => {
+                        let log = std::fs::read_to_string(log_file().unwrap());
+                        panic!("{error}\n{}", log.unwrap_or_default());
+                    }
                     Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
                 }
             };
@@ -669,6 +738,7 @@ mod service {
                 panic!("{first:?}");
             };
             assert!(unattended);
+            assert!(state().controlled, "the app has to know");
             let start = Control::StartVideo {
                 view: 0,
                 display: displays[0].id,

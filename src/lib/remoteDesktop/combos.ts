@@ -8,6 +8,8 @@ const NAMES: Record<string, [other: string, mac: string]> = {
   ShiftLeft: ['Shift', '⇧'],
   MetaLeft: ['Win', '⌘'],
   Escape: ['Esc', 'Esc'],
+  Equal: ['=', '='],
+  Minus: ['-', '-'],
 };
 
 export function comboLabel(codes: string[], mac: boolean): string {
@@ -18,7 +20,7 @@ export function comboLabel(codes: string[], mac: boolean): string {
 
 const STORAGE_KEY = 'gwshell-remote-combos';
 
-const isCombo = (value: unknown): value is string[] =>
+export const isCombo = (value: unknown): value is string[] =>
   Array.isArray(value) &&
   value.length > 0 &&
   value.length <= MODIFIERS.length + 1 &&

@@ -50,6 +50,8 @@ jobs:
           cargo test --lib live_host -- --ignored --nocapture --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --lib windows_encoder -- --ignored --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --lib starts_with_the_system -- --ignored
       # Last, as a failure may leave the screen locked.
       - name: Unattended service (Windows)
         if: runner.os == 'Windows'

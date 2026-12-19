@@ -4,8 +4,11 @@ use super::auth::AttemptLimiter;
 use super::awake::Awake;
 use super::bulk::{self, Conflict, Leftover, Listing, Rights, Task};
 use super::clipboard::{Clip, ClipboardSync};
+use super::host::session::Desk;
+use super::host::shared::Screens;
 use super::host::Notes;
-use super::link::{self, Link, LinkError};
+use super::link::{self, Link, LinkError, Wish};
+use super::log::{self, Visit};
 use super::notes::{self, Board};
 use super::protocol::{
     read_message, write_message, Control, RejectReason, Secret, ALPN, MAX_CONTROL_LEN, MAX_VIEWS,
@@ -23,11 +26,11 @@ use iroh::{Endpoint, SecretKey};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot};
 
 const IDENTITY_KEY: &str = "remote_identity";
@@ -35,6 +38,8 @@ const HOST_KEY: &str = "remote_host";
 const SERVERS_KEY: &str = "remote_servers";
 const HOST_EVENT: &str = "remote-host-changed";
 const MIN_PASSWORD_LEN: usize = 8;
+/// Each gets the whole picture, which the connection here has to carry.
+const MAX_WATCHERS: usize = 4;
 /// How long the user has to answer before a visitor is turned away.
 const ASK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -55,6 +60,14 @@ struct HostConfig {
     temporary: bool,
     /// Let the user decide about every connection.
     ask_first: bool,
+    /// Closing the window ends hosting, instead of hiding the app.
+    quit_on_close: bool,
+    /// Lock the app while it is controlled, as it holds access to servers.
+    lock_app: bool,
+    /// Minutes without input after which a session ends; 0 for never.
+    idle_minutes: u32,
+    /// Lock the screen after every session, whatever the controller wants.
+    lock_at_end: bool,
 }
 
 /// The host settings the user can switch.
@@ -68,6 +81,22 @@ pub struct HostOptions {
     pub unattended: bool,
     pub temporary: bool,
     pub ask_first: bool,
+    pub quit_on_close: bool,
+    pub lock_app: bool,
+    pub idle_minutes: u32,
+    pub lock_at_end: bool,
+}
+
+/// Who is connected to this computer.
+#[derive(Debug, Clone, Serialize)]
+pub struct Visitor {
+    /// Who controls it.
+    pub name: Option<String>,
+    pub watchers: Vec<String>,
+    /// Files can be sent to them.
+    pub files: bool,
+    /// The app should lock itself.
+    pub lock: bool,
 }
 
 /// Someone waiting for the user to let them in.
@@ -76,6 +105,8 @@ pub struct Request {
     pub id: u64,
     pub name: String,
     pub temporary: bool,
+    /// They only want to look.
+    pub watch: bool,
     /// Milliseconds left to answer.
     pub left: u64,
 }
@@ -101,6 +132,7 @@ impl HostConfig {
             sync_clipboard: self.sync_clipboard,
             servers,
             keep_awake: self.keep_awake,
+            lock_at_end: self.lock_at_end,
         }
     }
 
@@ -114,6 +146,10 @@ impl HostConfig {
             unattended: self.unattended,
             temporary: self.temporary,
             ask_first: self.ask_first,
+            quit_on_close: self.quit_on_close,
+            lock_app: self.lock_app,
+            idle_minutes: self.idle_minutes,
+            lock_at_end: self.lock_at_end,
         }
     }
 }
@@ -142,7 +178,24 @@ pub enum Ending {
     Closed,
     /// The connection broke; trying again makes sense.
     Lost,
+    /// The host has another controller now.
+    TakenOver,
+    /// Nothing was done for as long as the host allows.
+    Idle,
 }
+
+/// How the user wants to connect.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct Connecting {
+    /// Never go directly, which helps where the direct path is the worse one.
+    pub relay_only: bool,
+    pub take_over: bool,
+    #[serde(default)]
+    pub watch: bool,
+}
+
+/// Told when somebody comes and goes.
+type Record = Arc<dyn Fn(Visit) + Send + Sync>;
 
 /// Told whenever the host's state changes.
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -157,6 +210,9 @@ pub struct HostStatus {
     /// Why the host is not reachable by code, if it is not.
     pub error: Option<String>,
     pub controller: Option<String>,
+    /// Somebody is in control, so the settings are closed and the passwords
+    /// left out: what is on the screen here, they see and can click.
+    pub guarded: bool,
     pub permissions: host::Permissions,
     pub supported: bool,
     pub service: ServiceState,
@@ -164,16 +220,25 @@ pub struct HostStatus {
 
 #[derive(Default)]
 struct HostRuntime {
+    record: Option<Record>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     controller: Option<(String, Connection)>,
+    /// Those who only look.
+    watchers: Vec<(String, Connection)>,
     error: Option<String>,
     _awake: Option<Awake>,
+    stay_open: bool,
+    lock_app: bool,
+    /// Where files for the controller go.
+    offer: Option<mpsc::UnboundedSender<Vec<PathBuf>>>,
 }
 
 #[derive(Default)]
 pub struct RemoteManager {
     /// With the servers it uses.
     endpoint: tokio::sync::Mutex<Option<(Endpoint, Servers)>>,
+    /// For sessions that must not go directly. Made when first needed.
+    relay_only: tokio::sync::Mutex<Option<Endpoint>>,
     host: Mutex<HostRuntime>,
     /// Serialises start/stop/reconfigure.
     host_change: tokio::sync::Mutex<()>,
@@ -188,6 +253,7 @@ pub struct RemoteManager {
     leftovers: Mutex<HashMap<String, Leftover>>,
     terminals: Mutex<HashMap<String, mpsc::Sender<TerminalInput>>>,
     windows: Mutex<Vec<ViewWindow>>,
+    screens: Screens,
     /// What a controller has drawn on this computer's screens.
     pub notes: Arc<Board>,
 }
@@ -381,6 +447,22 @@ impl RemoteManager {
         Ok(open)
     }
 
+    /// An endpoint that only knows relays. It has an identity of its own, as
+    /// a relay serves each identity once.
+    async fn relay_endpoint(&self, servers: &Servers) -> Result<Endpoint, String> {
+        let mut slot = self.relay_only.lock().await;
+        if let Some(open) = slot.as_ref().filter(|e| !e.is_closed()) {
+            return Ok(open.clone());
+        }
+        let builder = servers.endpoint()?.clear_ip_transports();
+        let endpoint = tokio::time::timeout(Duration::from_secs(15), builder.bind())
+            .await
+            .map_err(|_| "starting the remote network timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        *slot = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+
     pub async fn servers(&self, state: &Arc<AppState>) -> Result<Servers, String> {
         blocking(state, load_servers).await
     }
@@ -394,9 +476,13 @@ impl RemoteManager {
     ) -> Result<(), String> {
         let servers = servers.cleaned()?;
         let _change = self.host_change.lock().await;
+        self.check_unguarded().await?;
         let config = blocking(state, load_config).await?;
         if let Some((endpoint, _)) = self.endpoint.lock().await.take() {
             // Closing waits for the other sides to answer.
+            tokio::spawn(async move { endpoint.close().await });
+        }
+        if let Some(endpoint) = self.relay_only.lock().await.take() {
             tokio::spawn(async move { endpoint.close().await });
         }
         self.arrange(state, app, config, servers).await?;
@@ -410,20 +496,47 @@ impl RemoteManager {
             tokio::task::spawn_blocking(|| (host::permissions(false), unattended::state()))
                 .await
                 .map_err(|e| e.to_string())?;
-        let offered = config.enabled && config.temporary && !config.unattended;
+        let guarded = self.controlled() || service.controlled;
+        let offered = config.enabled && config.temporary && !config.unattended && !guarded;
         let temporary_password = offered.then(|| self.visitors.lock().code(Instant::now()));
         let runtime = self.host.lock();
         Ok(HostStatus {
             temporary_password,
             options: config.options(),
             code: config.code,
-            password: config.password,
+            password: if guarded {
+                String::new()
+            } else {
+                config.password
+            },
+            guarded,
             error: runtime.error.clone(),
             controller: runtime.controller.as_ref().map(|(name, _)| name.clone()),
             permissions,
             supported: host::platform().is_ok(),
             service,
         })
+    }
+
+    /// Whether somebody controls this computer, and with it this app.
+    fn controlled(&self) -> bool {
+        self.host.lock().controller.is_some()
+    }
+
+    /// The same, also when they came through the service.
+    async fn guarded(&self) -> bool {
+        self.controlled()
+            || tokio::task::spawn_blocking(|| unattended::state().controlled)
+                .await
+                .unwrap_or(false)
+    }
+
+    /// Refuse what a visitor must not do, such as giving themselves rights.
+    pub async fn check_unguarded(&self) -> Result<(), String> {
+        if self.guarded().await {
+            return Err("being_controlled".into());
+        }
+        Ok(())
     }
 
     /// Change the host settings and bring the service in line with them.
@@ -443,14 +556,26 @@ impl RemoteManager {
             }
         }
         let _change = self.host_change.lock().await;
+        // Turning it all off is always possible, but nothing else with it.
+        let off = self.guarded().await && !options.enabled;
+        if !off {
+            self.check_unguarded().await?;
+        }
         let (config, servers) = blocking(state, move |db| {
             let mut config = load_config(db)?;
             config.enabled = options.enabled;
+            if off {
+                return Ok((config, load_servers(db)?));
+            }
             config.sync_clipboard = options.sync_clipboard;
             config.allow_files = options.allow_files;
             config.allow_shell = options.allow_shell;
             config.keep_awake = options.keep_awake;
             config.unattended = options.unattended;
+            config.quit_on_close = options.quit_on_close;
+            config.lock_app = options.lock_app;
+            config.idle_minutes = options.idle_minutes;
+            config.lock_at_end = options.lock_at_end;
             // The service has no window to show or ask anything in.
             config.temporary = options.temporary && !options.unattended;
             config.ask_first = options.ask_first && !options.unattended;
@@ -548,7 +673,9 @@ impl RemoteManager {
     pub fn disconnect_controller(&self) {
         // Nobody answers any more, which counts as no.
         self.asking.lock().take();
-        if let Some((_, connection)) = self.host.lock().controller.take() {
+        let mut runtime = self.host.lock();
+        let watchers = std::mem::take(&mut runtime.watchers);
+        for (_, connection) in runtime.controller.take().into_iter().chain(watchers) {
             connection.close(0u32.into(), b"disconnected by host");
         }
     }
@@ -564,6 +691,8 @@ impl RemoteManager {
         }
         runtime.error = None;
         runtime._awake = None;
+        runtime.stay_open = false;
+        runtime.record = None;
     }
 
     async fn start_host(
@@ -579,15 +708,31 @@ impl RemoteManager {
             let _ = app.emit(HOST_EVENT, ());
             // The question must be seen, or it is always answered with no.
             if manager.asking.lock().is_some() {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
+                crate::tray::show(&app);
+            }
+        });
+        let stored_in = state.clone();
+        let (entries, mut visits) = mpsc::unbounded_channel::<Visit>();
+        // One after the other, or the end could be stored before the start.
+        tokio::spawn(async move {
+            while let Some(visit) = visits.recv().await {
+                let stored = blocking(&stored_in, |db| log::record(db, visit)).await;
+                if let Err(error) = stored {
+                    eprintln!("[remote] the visit was not recorded: {error}");
                 }
             }
         });
+        let record: Record = Arc::new(move |visit| {
+            let _ = entries.send(visit);
+        });
+        let (stay_open, lock_app) = (!config.quit_on_close, config.lock_app);
         let notes = notes::show_in(drawn_on, self.notes.clone());
-        self.host_on(endpoint, servers, config, notify, Some(notes))
+        self.host_on(endpoint, servers, config, notify, Some(notes))?;
+        let mut runtime = self.host.lock();
+        runtime.stay_open = stay_open;
+        runtime.lock_app = lock_app;
+        runtime.record = Some(record);
+        Ok(())
     }
 
     /// Host without the app: no window, no database, no signed-in user.
@@ -596,6 +741,8 @@ impl RemoteManager {
         self: &Arc<Self>,
         setup: Setup,
         identity: SecretKey,
+        log: fn(&str),
+        mark_controlled: fn(bool),
     ) -> Result<(), String> {
         let builder = setup.servers.endpoint()?.secret_key(identity);
         let endpoint = builder.bind().await.map_err(|e| e.to_string())?;
@@ -612,8 +759,23 @@ impl RemoteManager {
             unattended: true,
             temporary: false,
             ask_first: false,
+            quit_on_close: false,
+            lock_app: false,
+            idle_minutes: 0,
+            lock_at_end: setup.lock_at_end,
         };
-        self.host_on(endpoint, setup.servers, config, Arc::new(|| {}), None)
+        let manager = Arc::downgrade(self);
+        let notify = Arc::new(move || {
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            mark_controlled(manager.controlled());
+            let error = manager.host.lock().error.clone();
+            if let Some(error) = error {
+                log(&error);
+            }
+        });
+        self.host_on(endpoint, setup.servers, config, notify, None)
     }
 
     fn host_on(
@@ -708,6 +870,55 @@ impl RemoteManager {
         Ok(())
     }
 
+    /// Who is connected to this computer through the app.
+    pub fn visitor(&self) -> Option<Visitor> {
+        let runtime = self.host.lock();
+        let name = runtime.controller.as_ref().map(|(name, _)| name.clone());
+        let watchers: Vec<_> = runtime.watchers.iter().map(|w| w.0.clone()).collect();
+        (name.is_some() || !watchers.is_empty()).then(|| Visitor {
+            name,
+            watchers,
+            files: runtime.offer.is_some(),
+            lock: runtime.lock_app,
+        })
+    }
+
+    /// Let the controller fetch these.
+    pub fn offer(&self, paths: Vec<PathBuf>) -> Result<(), String> {
+        let runtime = self.host.lock();
+        let offer = runtime.offer.as_ref().ok_or(bulk::FILES_DISABLED)?;
+        offer.send(paths).map_err(|_| "not connected".into())
+    }
+
+    /// Whether closing the window should leave the app running.
+    pub fn stays_open(&self) -> bool {
+        self.host.lock().stay_open
+    }
+
+    /// Note the start of a visit; what it returns notes the end.
+    fn visit(&self, link: &Link) -> impl FnOnce() {
+        let record = self.host.lock().record.clone();
+        let visit = Visit {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: displayable(&link.peer_name),
+            watch: link.wish.watch,
+            temporary: link.temporary,
+            from: log::now(),
+            to: None,
+        };
+        if let Some(record) = &record {
+            record(visit.clone());
+        }
+        move || {
+            if let Some(record) = record {
+                record(Visit {
+                    to: Some(log::now()),
+                    ..visit
+                });
+            }
+        }
+    }
+
     /// Tell the controller why it has to go.
     async fn turn_away(mut link: Link, reason: &str) {
         let notice = Control::Error {
@@ -730,6 +941,7 @@ impl RemoteManager {
                 id,
                 name: displayable(&link.peer_name),
                 temporary: link.temporary,
+                watch: link.wish.watch,
                 left: 0,
             },
             until,
@@ -751,26 +963,24 @@ impl RemoteManager {
         verdict
     }
 
-    async fn serve(
-        &self,
-        mut link: Link,
-        config: &HostConfig,
-        notify: &Notify,
-        notes: Option<Notes>,
-    ) {
-        let peer = *link.connection.remote_id().as_bytes();
-        let before = self.visitors.lock().returning(&peer, Instant::now());
+    /// End the present session if the new controller may take its place.
+    async fn make_room(&self, link: &Link) {
         // Someone coming back after a broken connection, which this side may
         // not have noticed yet, must not find the place taken by themselves.
-        let stale = self
-            .host
-            .lock()
-            .controller
-            .as_ref()
-            .map(|(_, connection)| connection.clone())
-            .filter(|old| old.remote_id() == link.connection.remote_id());
-        if let Some(stale) = stale {
-            stale.close(0u32.into(), b"replaced");
+        let current = self.host.lock().controller.clone();
+        let reason = current.and_then(|(_, old)| {
+            if old.remote_id() == link.connection.remote_id() {
+                Some((old, b"replaced".as_slice()))
+            } else if link.wish.take_over && !link.temporary {
+                // Whoever knows the permanent password is at home here; a
+                // one-time visitor is not.
+                Some((old, link::TAKEN_OVER))
+            } else {
+                None
+            }
+        });
+        if let Some((old, reason)) = reason {
+            old.close(0u32.into(), reason);
             for _ in 0..30 {
                 if !self.busy.load(Ordering::Acquire) {
                     break;
@@ -778,6 +988,80 @@ impl RemoteManager {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+
+    /// Show the screen to someone, next to whoever controls it.
+    async fn serve_watcher(&self, mut link: Link, config: &HostConfig, notify: &Notify) {
+        // One-time passwords are for one helper, and are used up by that.
+        if link.temporary {
+            Self::turn_away(link, "watch_refused").await;
+            return;
+        }
+        if config.ask_first {
+            // One question at a time: a second would count as a no to the first.
+            if self.asking.lock().is_some() {
+                Self::turn_away(link, "busy").await;
+                return;
+            }
+            if let Err(reason) = self.ask(&mut link, notify).await {
+                Self::turn_away(link, reason).await;
+                return;
+            }
+        }
+        let connection = link.connection.clone();
+        let admitted = {
+            let mut runtime = self.host.lock();
+            let watchers = &mut runtime.watchers;
+            // Coming back after a broken connection.
+            watchers.retain(|(_, old)| {
+                let same = old.remote_id() == connection.remote_id();
+                if same {
+                    old.close(0u32.into(), b"replaced");
+                }
+                !same
+            });
+            let room = watchers.len() < MAX_WATCHERS;
+            if room {
+                watchers.push((displayable(&link.peer_name), connection.clone()));
+            }
+            room
+        };
+        if !admitted {
+            Self::turn_away(link, "watch_full").await;
+            return;
+        }
+        let leaves = self.visit(&link);
+        notify();
+        if let Ok(platform) = host::platform() {
+            let platform = self.screens.open(platform, false);
+            let desk = Desk {
+                watch: true,
+                ..Default::default()
+            };
+            let _ = host::session::run(link, platform, None, Rights::default(), desk).await;
+        }
+        leaves();
+        let id = connection.stable_id();
+        let mut runtime = self.host.lock();
+        runtime.watchers.retain(|(_, c)| c.stable_id() != id);
+        drop(runtime);
+        notify();
+    }
+
+    async fn serve(
+        &self,
+        mut link: Link,
+        config: &HostConfig,
+        notify: &Notify,
+        notes: Option<Notes>,
+    ) {
+        if link.wish.watch {
+            self.serve_watcher(link, config, notify).await;
+            return;
+        }
+        let peer = *link.connection.remote_id().as_bytes();
+        let before = self.visitors.lock().returning(&peer, Instant::now());
+        self.make_room(&link).await;
         if self.busy.swap(true, Ordering::AcqRel) {
             Self::turn_away(link, "busy").await;
             return;
@@ -795,24 +1079,44 @@ impl RemoteManager {
         }
         let connection = link.connection.clone();
         let name = displayable(&link.peer_name);
+        let leaves = self.visit(&link);
         self.host.lock().controller = Some((name, connection.clone()));
-        notify();
         // Files and terminals leave no trace on the screen, which is too much
         // for someone who was only let in this once.
         let rights = Rights {
             files: config.allow_files && !temporary,
             shell: config.allow_shell && !temporary,
         };
+        let (offer, offering) = mpsc::unbounded_channel();
+        // The controller has the mouse too, so it could pick any file itself.
+        // The service has nobody in front of it to pick files.
+        if notes.is_some() && rights.files {
+            self.host.lock().offer = Some(offer);
+        }
+        notify();
+        let desk = Desk {
+            notes,
+            offering: Some(offering),
+            watch: false,
+            lock_at_end: config.lock_at_end,
+            idle: (config.idle_minutes > 0)
+                .then(|| Duration::from_secs(u64::from(config.idle_minutes) * 60)),
+        };
         if let Ok(platform) = host::platform() {
+            let platform = self.screens.open(platform, true);
             let clipboard = config
                 .sync_clipboard
                 .then(ClipboardSync::start)
                 .and_then(Result::ok);
-            let _ = host::session::run(link, platform, clipboard, rights, notes.clone()).await;
+            let _ = host::session::run(link, platform, clipboard, rights, desk).await;
         }
+        leaves();
         let broken = link::is_broken(&connection);
         self.visitors.lock().ended(broken, Instant::now());
-        self.host.lock().controller = None;
+        let mut runtime = self.host.lock();
+        runtime.controller = None;
+        runtime.offer = None;
+        drop(runtime);
         self.busy.store(false, Ordering::Release);
         notify();
     }
@@ -826,15 +1130,23 @@ impl RemoteManager {
         id: String,
         code: &str,
         password: &str,
-        sync_clipboard: bool,
+        how: Connecting,
         on_control: impl Fn(Control) + Send + Sync + 'static,
         on_frame: impl Fn(Vec<u8>) -> bool + Send + Sync + 'static,
         on_end: impl FnOnce(Ending) + Send + 'static,
     ) -> Result<String, String> {
         let code = rendezvous::normalize_code(code)?;
-        let (endpoint, servers) = self.endpoint(state).await?;
+        let (mut endpoint, servers) = self.endpoint(state).await?;
+        if how.relay_only {
+            endpoint = self.relay_endpoint(&servers).await?;
+        }
         let host = rendezvous::resolve(&servers, &code).await?;
-        let link = link::connect(&endpoint, host.into(), password, &device_name())
+        let name = device_name();
+        let wish = Wish {
+            take_over: how.take_over,
+            watch: how.watch,
+        };
+        let link = link::connect(&endpoint, host.into(), password, &name, wish)
             .await
             .map_err(describe)?;
         let Link {
@@ -873,15 +1185,15 @@ impl RemoteManager {
             }
         };
         let complain = report.clone();
-        let mut clipboard = sync_clipboard
-            .then(ClipboardSync::start)
-            .and_then(Result::ok);
+        // What is copied here is none of their business when only looking.
+        let mut clipboard = (!how.watch).then(ClipboardSync::start).and_then(Result::ok);
         let inbox = clipboard.as_ref().map(ClipboardSync::inbox);
         // The host may only send clipboard images, never touch our files.
         tokio::spawn(bulk::serve(
             connection.clone(),
             Rights::default(),
             inbox.clone(),
+            Default::default(),
         ));
         let images = connection.clone();
         let writer = tokio::spawn(async move {
@@ -973,6 +1285,10 @@ impl RemoteManager {
             }
             let ending = if link::is_broken(&frames) {
                 Ending::Lost
+            } else if link::is_closed_for(&frames, link::TAKEN_OVER) {
+                Ending::TakenOver
+            } else if link::is_closed_for(&frames, link::IDLE) {
+                Ending::Idle
             } else {
                 Ending::Closed
             };
@@ -1306,6 +1622,7 @@ impl RemoteManager {
 mod tests {
     use super::super::link::tests::connected_pair;
     use super::*;
+    use crate::remote::protocol::VideoHeader;
 
     async fn asked(answer: Option<bool>) -> (Result<(), &'static str>, Vec<Control>) {
         let (mut controller, mut host, _endpoints) = connected_pair().await;
@@ -1373,6 +1690,195 @@ mod tests {
         assert_eq!(manager.windows("tab").len(), 1);
         assert_eq!(manager.window_closed("b"), None);
         assert!(manager.open_view("other", "a", |_| true).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_the_permanent_password_can_take_over() {
+        for (take_over, temporary) in [(true, false), (true, true), (false, false)] {
+            let (first, present, _first_endpoints) = connected_pair().await;
+            let (_second, mut newcomer, _endpoints) = connected_pair().await;
+            (newcomer.wish.take_over, newcomer.temporary) = (take_over, temporary);
+            let manager = RemoteManager::default();
+            assert!(manager.check_unguarded().await.is_ok());
+            manager.host.lock().controller = Some(("Ann".into(), present.connection));
+            assert!(manager.check_unguarded().await.is_err());
+            manager.make_room(&newcomer).await;
+            let closed = first.connection.closed();
+            let closed = tokio::time::timeout(Duration::from_millis(300), closed).await;
+            let allowed = take_over && !temporary;
+            assert_eq!(closed.is_ok(), allowed);
+            assert_eq!(
+                link::is_closed_for(&first.connection, link::TAKEN_OVER),
+                allowed
+            );
+        }
+    }
+
+    /// The next picture that can stand alone, with its size.
+    async fn next_keyframe(connection: &Connection) -> (VideoHeader, Vec<u8>) {
+        let wait = async {
+            loop {
+                let frame = link::receive_frame(connection).await.unwrap();
+                let header = VideoHeader::decode(&frame).unwrap();
+                if header.keyframe {
+                    return (header, frame[VideoHeader::LEN..].to_vec());
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait)
+            .await
+            .expect("no picture arrived")
+    }
+
+    /// Everything but the window: real screens, encoders and connections.
+    /// With `GWSHELL_DUMP` it leaves the pictures there.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a desktop"]
+    async fn live_host_shows_one_screen_to_two_people() {
+        let manager = Arc::new(RemoteManager::default());
+        let visits = Arc::new(Mutex::new(Vec::new()));
+        let noted = visits.clone();
+        manager.host.lock().record = Some(Arc::new(move |visit| noted.lock().push(visit)));
+        let notify: Notify = Arc::new(|| {});
+        let serve = |link: Link| {
+            let (manager, notify) = (manager.clone(), notify.clone());
+            let config = HostConfig::default();
+            tokio::spawn(async move { manager.serve(link, &config, &notify, None).await })
+        };
+        let (mut lead, host, _lead_endpoints) = connected_pair().await;
+        let (mut viewer, mut viewed, _viewer_endpoints) = connected_pair().await;
+        viewed.wish.watch = true;
+        let tasks = [serve(host), serve(viewed)];
+
+        let mut display = None;
+        for (link, watches) in [(&mut lead, false), (&mut viewer, true)] {
+            let first = read_message(&mut link.control_rx, MAX_CONTROL_LEN).await;
+            let Ok(Control::Displays {
+                displays, watching, ..
+            }) = first
+            else {
+                panic!("{first:?}");
+            };
+            assert_eq!(watching, watches);
+            display = displays
+                .iter()
+                .find(|d| d.primary)
+                .or(displays.first())
+                .cloned();
+        }
+        let display = display.unwrap();
+        println!("{display:?}");
+        assert!(manager.check_unguarded().await.is_err());
+        assert_eq!(manager.visitor().unwrap().watchers.len(), 1);
+
+        let start = |max_edge| Control::StartVideo {
+            view: 0,
+            display: display.id,
+            max_fps: 60,
+            max_bitrate_kbps: 20_000,
+            max_edge,
+            hevc: false,
+        };
+        let dump = |name: &str, data: &[u8]| {
+            if let Some(dir) = std::env::var_os("GWSHELL_DUMP") {
+                std::fs::write(Path::new(&dir).join(name), data).unwrap();
+            }
+        };
+        // The one in control decides about the size, also when coming second.
+        write_message(&mut viewer.control_tx, &start(480))
+            .await
+            .unwrap();
+        let (header, _) = next_keyframe(&viewer.connection).await;
+        assert_eq!(header.width.max(header.height), 480);
+        for (edge, name) in [(800, "small"), (0, "full")] {
+            write_message(&mut lead.control_tx, &start(edge))
+                .await
+                .unwrap();
+            let wanted = match edge {
+                0 => display.width.max(display.height) & !1,
+                edge => edge,
+            };
+            for (link, who) in [(&lead, "lead"), (&viewer, "viewer")] {
+                loop {
+                    let (header, data) = next_keyframe(&link.connection).await;
+                    println!(
+                        "{who}: {}x{}, {} bytes",
+                        header.width,
+                        header.height,
+                        data.len()
+                    );
+                    // Pictures of the size before may still be on their way.
+                    if u32::from(header.width.max(header.height)) == wanted {
+                        dump(&format!("{name}-{who}.h264"), &data);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // One leaving must not take the picture from the other.
+        viewer.connection.close(0u32.into(), b"");
+        let again = Control::RequestKeyframe { view: 0 };
+        for _ in 0..3 {
+            write_message(&mut lead.control_tx, &again).await.unwrap();
+            next_keyframe(&lead.connection).await;
+        }
+        lead.connection.close(0u32.into(), b"");
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(20), task)
+                .await
+                .expect("the session goes on")
+                .unwrap();
+        }
+        assert!(manager.visitor().is_none());
+        assert!(manager.check_unguarded().await.is_ok());
+        let ended = visits
+            .lock()
+            .iter()
+            .filter(|v: &&Visit| v.to.is_some())
+            .count();
+        assert_eq!((visits.lock().len(), ended), (4, 2));
+    }
+
+    #[tokio::test]
+    async fn watching_needs_the_permanent_password_and_a_free_place() {
+        let config = HostConfig::default();
+        let notify: Notify = Arc::new(|| {});
+        for (temporary, reason) in [(true, "watch_refused"), (false, "watch_full")] {
+            let manager = RemoteManager::default();
+            let mut present = Vec::new();
+            for _ in 0..MAX_WATCHERS {
+                let (controller, host, endpoints) = connected_pair().await;
+                let watcher = ("Bob".into(), host.connection.clone());
+                manager.host.lock().watchers.push(watcher);
+                present.push((controller, host, endpoints));
+            }
+            let (mut controller, mut host, _endpoints) = connected_pair().await;
+            host.temporary = temporary;
+            let (_, message) = tokio::join!(manager.serve_watcher(host, &config, &notify), async {
+                let message: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
+                    .await
+                    .unwrap();
+                controller.connection.close(0u32.into(), b"");
+                message
+            });
+            let message_expected = reason.to_string();
+            assert_eq!(
+                message,
+                Control::Error {
+                    message: message_expected
+                }
+            );
+            // Ending things ends them for everyone.
+            manager.disconnect_controller();
+            for (controller, ..) in &present {
+                let closed = controller.connection.closed();
+                tokio::time::timeout(Duration::from_secs(5), closed)
+                    .await
+                    .unwrap();
+            }
+            assert!(manager.visitor().is_none());
+        }
     }
 
     #[tokio::test]

@@ -2,13 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Toggle } from '../Settings/SettingsControls';
 import type { RemoteDisplay, RemoteSession, RemoteState } from '../../lib/remoteDesktop/session';
-import { bitrateFor, MAX_BITRATE_MBPS } from '../../lib/remoteDesktop/prefs';
+import { bitrateFor, MAX_BITRATE_MBPS, MIN_OPACITY, ZOOMS } from '../../lib/remoteDesktop/prefs';
+import { clock } from '../../lib/remoteDesktop/clock';
+import { canRecord } from '../../lib/remoteDesktop/recording';
+import { LOCAL_MAC } from '../../lib/remoteDesktop/input';
 
-const clock = (ms: number) => {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const two = (n: number) => String(n).padStart(2, '0');
-  return `${two(Math.floor(s / 3600))}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}`;
-};
 const ms = (value: number | null) => (value === null ? '–' : `${Math.round(value)} ms`);
 
 /** Everything about a session that is needed too rarely for the toolbar. */
@@ -16,10 +14,12 @@ export const RemoteMenu: React.FC<{
   session: RemoteSession;
   state: RemoteState;
   title: string;
+  zoom: number;
+  onZoom: (by: 1 | -1) => void;
   /** Asks first; resolves to whether the user agreed. */
   ask: (title: string, message: string) => Promise<boolean>;
   children?: React.ReactNode;
-}> = ({ session, state, title, ask, children }) => {
+}> = ({ session, state, title, zoom, onZoom, ask, children }) => {
   const { t } = useTranslation();
   const { prefs, stats } = state;
   const bitrate = Math.round(bitrateFor(prefs) / 1000);
@@ -62,6 +62,7 @@ export const RemoteMenu: React.FC<{
     [t('remote_stat_latency'), ms(stats.rttMs)],
     [t('remote_stat_latency_average'), ms(stats.rttAverage)],
     [t('remote_stat_latency_max'), ms(stats.rttMax)],
+    [t('remote_stat_loss'), `${state.loss.toFixed(1)}%`],
     [t('remote_stat_duration'), clock(performance.now() - stats.since)],
   ];
   const row = (label: string, value: boolean, onChange: (on: boolean) => void, desc?: string) => (
@@ -76,8 +77,106 @@ export const RemoteMenu: React.FC<{
 
   return (
     <aside className="remote-menu" aria-label={t('remote_more')}>
-      {row(t('remote_view_only'), state.viewOnly, (on) => session.setViewOnly(on))}
+      {!state.watching &&
+        row(t('remote_view_only'), state.viewOnly, (on) => session.setViewOnly(on))}
+      {canRecord() &&
+        (state.hasPicture || state.recording !== null) &&
+        !session.mini &&
+        row(
+          t('remote_record'),
+          state.recording !== null,
+          (on) => void session.record(on),
+          t('remote_record_desc'),
+        )}
       {row(t('remote_actual_size'), prefs.actualSize, (on) => session.setPrefs({ actualSize: on }))}
+      <div className="remote-menu-row">
+        <span>{`${t('remote_zoom')} ${Math.round(zoom * 100)}%`}</span>
+        <button
+          type="button"
+          disabled={zoom === ZOOMS[0]}
+          aria-label={t('remote_zoom_out')}
+          onClick={() => onZoom(-1)}
+        >
+          −
+        </button>
+        <button
+          type="button"
+          disabled={zoom === ZOOMS[ZOOMS.length - 1]}
+          aria-label={t('remote_zoom_in')}
+          onClick={() => onZoom(1)}
+        >
+          +
+        </button>
+      </div>
+      {row(
+        t('remote_hide_toolbar'),
+        prefs.hideToolbar,
+        (on) => session.setPrefs({ hideToolbar: on }),
+        t('remote_hide_toolbar_desc'),
+      )}
+      {row(t('remote_show_network'), prefs.showNetwork, (on) =>
+        session.setPrefs({ showNetwork: on }),
+      )}
+      {row(
+        t('remote_relay_only'),
+        prefs.relayOnly,
+        (on) => session.setPrefs({ relayOnly: on }),
+        t('remote_relay_only_desc'),
+      )}
+      {row(
+        t('remote_h264_only'),
+        prefs.h264Only,
+        (on) => session.setPrefs({ h264Only: on }),
+        t('remote_h264_only_desc'),
+      )}
+      {LOCAL_MAC !== state.remoteMac &&
+        row(
+          t('remote_swap_modifiers'),
+          !prefs.keepModifiers,
+          (on) => session.setPrefs({ keepModifiers: !on }),
+          t('remote_swap_modifiers_desc'),
+        )}
+      {session.mini && (
+        <label className="remote-menu-row">
+          <span>{t('remote_mini_opacity')}</span>
+          <input
+            type="range"
+            min={MIN_OPACITY}
+            max={1}
+            step={0.05}
+            value={prefs.miniOpacity}
+            onChange={(e) =>
+              void session.setMiniOpacity(Number(e.target.value)).catch(console.error)
+            }
+          />
+          <span className="remote-menu-value">{`${Math.round(prefs.miniOpacity * 100)}%`}</span>
+        </label>
+      )}
+      <label className="remote-menu-row">
+        <span>{t('remote_volume')}</span>
+        <input
+          type="range"
+          min={0}
+          max={1}
+          step={0.05}
+          disabled={!state.sound}
+          value={prefs.volume}
+          onChange={(e) => session.setVolume(Number(e.target.value))}
+        />
+        <span className="remote-menu-value">{`${Math.round(prefs.volume * 100)}%`}</span>
+      </label>
+      <label className="remote-menu-row">
+        <span>{t('remote_mouse_speed')}</span>
+        <input
+          type="range"
+          min={0.25}
+          max={4}
+          step={0.25}
+          value={prefs.mouseSpeed}
+          onChange={(e) => session.setPrefs({ mouseSpeed: Number(e.target.value) })}
+        />
+        <span className="remote-menu-value">{`${prefs.mouseSpeed}×`}</span>
+      </label>
       {row(t('remote_custom_bitrate'), prefs.bitrateKbps !== null, (on) =>
         session.setPrefs({ bitrateKbps: on ? bitrateFor(prefs) : null }),
       )}
@@ -94,21 +193,25 @@ export const RemoteMenu: React.FC<{
           <span>{`${draft ?? bitrate} Mbps`}</span>
         </label>
       )}
-      {row(
-        t('remote_silence'),
-        state.silent,
-        (on) => session.setSilent(on),
-        t('remote_silence_desc'),
+      {!state.watching && (
+        <>
+          {row(
+            t('remote_silence'),
+            state.silent,
+            (on) => session.setSilent(on),
+            t('remote_silence_desc'),
+          )}
+          {row(t('remote_lock_at_end'), prefs.lockAtEnd, (on) => void setLockAtEnd(on))}
+          <div className="remote-menu-row">
+            <button type="button" onClick={() => void power('restart')}>
+              {t('remote_restart')}
+            </button>
+            <button type="button" onClick={() => void power('shutdown')}>
+              {t('remote_shutdown')}
+            </button>
+          </div>
+        </>
       )}
-      {row(t('remote_lock_at_end'), prefs.lockAtEnd, (on) => void setLockAtEnd(on))}
-      <div className="remote-menu-row">
-        <button type="button" onClick={() => void power('restart')}>
-          {t('remote_restart')}
-        </button>
-        <button type="button" onClick={() => void power('shutdown')}>
-          {t('remote_shutdown')}
-        </button>
-      </div>
       {others.length > 0 && (
         <div className="remote-menu-displays">
           <span>{t('remote_windows')}</span>

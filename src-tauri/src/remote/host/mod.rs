@@ -13,6 +13,7 @@ pub mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_encoder;
 pub mod session;
+pub mod shared;
 #[cfg(any(test, not(target_os = "macos")))]
 pub mod software;
 #[cfg(windows)]
@@ -40,6 +41,19 @@ pub struct EncoderConfig {
     pub bitrate_kbps: u32,
 }
 
+impl EncoderConfig {
+    /// H.264 encoders refuse pictures larger than 4K, so shrink those.
+    pub fn within_limits(mut self) -> Self {
+        let (long, short) = (self.width.max(self.height), self.width.min(self.height));
+        let scale = (3840.0 / f64::from(long)).min(2160.0 / f64::from(short));
+        if self.codec == Codec::H264 && scale < 1.0 {
+            let even = |v: u32| ((f64::from(v) * scale) as u32 & !1).max(2);
+            (self.width, self.height) = (even(self.width), even(self.height));
+        }
+        self
+    }
+}
+
 /// One encoded picture in Annex-B form. Keyframes carry their parameter sets,
 /// so a decoder can start from any of them.
 #[derive(Debug, Clone)]
@@ -55,6 +69,10 @@ pub enum VideoEvent {
     Frame(EncodedFrame),
     /// The capture ended on its own, e.g. permission revoked mid-session.
     Stopped(String),
+    /// The size of the frames that follow, where it is not the one asked for.
+    Size(u32, u32),
+    /// Frames were left out, so the next keyframe is needed.
+    Behind,
 }
 
 /// Asked before each frame is encoded; false skips it. Skipping here keeps the
@@ -422,6 +440,7 @@ mod live_host {
         let next = || match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(VideoEvent::Frame(frame)) => frame,
             Ok(VideoEvent::Stopped(error)) => panic!("capture stopped: {error}"),
+            Ok(_) => unreachable!(),
             Err(_) => panic!("no picture arrived"),
         };
         let mut video = platform
@@ -475,6 +494,35 @@ mod live_host {
             assert!(covered > first.data.len() / 4);
             drop(curtain);
         }
+
+        // Two people looking at one display, which Windows hands out once.
+        drop(video);
+        let screens = shared::Screens::default();
+        let mut places = Vec::new();
+        let mut pictures = Vec::new();
+        for (leads, width) in [(true, display.width & !1), (false, 640)] {
+            let (tx, rx) = mpsc::channel();
+            let sink: VideoSink = Arc::new(move |event| {
+                let _ = tx.send(event);
+            });
+            let shared = screens.open(self::platform().unwrap(), leads);
+            let config = EncoderConfig { width, ..config };
+            let gate = Arc::new(|| true);
+            places.push(shared.start_video(display.id, config, gate, sink).unwrap());
+            pictures.push(rx);
+        }
+        for rx in &pictures {
+            let frame = loop {
+                match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    VideoEvent::Frame(frame) => break frame,
+                    VideoEvent::Stopped(error) => panic!("capture stopped: {error}"),
+                    _ => {}
+                }
+            };
+            assert!(frame.keyframe, "a decoder has to be able to start here");
+        }
+        println!("two people saw the same display");
+        drop(places);
 
         // Machines without a sound device are fine; just say so.
         let sound = platform.start_audio(Box::new(|_| {}));

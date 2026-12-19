@@ -56,7 +56,7 @@ export const TitleBar: React.FC = () => {
 
   const handleClose = () => {
     if (isTauriRuntime()) {
-      invoke('quit_app').catch(() => {
+      invoke('close_main_window').catch(() => {
         getAppWindow()
           ?.close()
           .catch(() => {});

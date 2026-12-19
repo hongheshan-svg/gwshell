@@ -139,7 +139,7 @@ export class RemoteView {
         max_fps: prefs.fps,
         max_bitrate_kbps: bitrateFor({ maxEdge, bitrateKbps: mini ? null : prefs.bitrateKbps }),
         max_edge: maxEdge,
-        hevc,
+        hevc: hevc && !prefs.h264Only,
       });
     } catch (error) {
       console.error('Remote view failed to open:', error);

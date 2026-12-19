@@ -102,7 +102,7 @@ async fn connect_proxy(p: &ConnectParams) -> Result<TokioTcp, String> {
 
 /// RFC 1928 SOCKS5 CONNECT (+ RFC 1929 username/password auth). Reads exactly
 /// the reply bytes, so nothing the target sends afterwards is consumed.
-async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     host: &str,
     port: u16,

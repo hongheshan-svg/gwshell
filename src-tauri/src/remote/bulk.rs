@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 const MAX_REQUEST_LEN: usize = 64 * 1024;
@@ -373,17 +375,21 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Create `name` in `dir`, numbering it rather than replacing anything.
-async fn create_unique(dir: &Path, name: &str) -> Result<(tokio::fs::File, PathBuf), String> {
+pub(super) fn numbered(dir: &Path, name: &str, attempt: u32) -> PathBuf {
     let (stem, extension) = match name.rfind('.') {
         Some(dot) if dot > 0 => name.split_at(dot),
         _ => (name, ""),
     };
+    match attempt {
+        0 => dir.join(name),
+        n => dir.join(format!("{stem} ({n}){extension}")),
+    }
+}
+
+/// Create `name` in `dir`, numbering it rather than replacing anything.
+async fn create_unique(dir: &Path, name: &str) -> Result<(tokio::fs::File, PathBuf), String> {
     for attempt in 0..1000 {
-        let path = match attempt {
-            0 => dir.join(name),
-            n => dir.join(format!("{stem} ({n}){extension}")),
-        };
+        let path = numbered(dir, name, attempt);
         let options = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -456,12 +462,58 @@ fn dunce_canonical(path: &Path) -> Result<PathBuf, String> {
     Ok(full)
 }
 
+/// More at once is better sent as a folder.
+const MAX_OFFERS: usize = 100;
+
+/// How the other side is to see what the user here has picked for it. This
+/// opens nothing: fetching takes the right to files.
+pub fn describe_offer(paths: Vec<PathBuf>) -> Vec<Entry> {
+    let describe = |path: PathBuf| {
+        let path = dunce_canonical(&path).ok()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        Some(Entry {
+            name: path.file_name()?.to_string_lossy().into_owned(),
+            path: path.to_str()?.into(),
+            dir: meta.is_dir(),
+            link: false,
+            size: if meta.is_file() { meta.len() } else { 0 },
+        })
+    };
+    paths
+        .into_iter()
+        .take(MAX_OFFERS)
+        .filter_map(describe)
+        .collect()
+}
+
+/// Room for what the peer has open at a time. Terminals and ports stay open for
+/// long, so there is room for many.
+#[derive(Clone)]
+pub struct Slots(Arc<Semaphore>);
+
+impl Slots {
+    const COUNT: usize = 128;
+
+    pub fn in_use(&self) -> bool {
+        self.0.available_permits() < Self::COUNT
+    }
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(Self::COUNT)))
+    }
+}
+
 /// Answer transfers the peer opens, until the connection ends.
-pub async fn serve(connection: Connection, rights: Rights, clipboard: Option<ClipboardInbox>) {
-    // Terminals and ports stay open for long, so there is room for many.
-    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
+pub async fn serve(
+    connection: Connection,
+    rights: Rights,
+    clipboard: Option<ClipboardInbox>,
+    slots: Slots,
+) {
     while let Ok((mut tx, mut rx)) = connection.accept_bi().await {
-        let Ok(slot) = slots.clone().acquire_owned().await else {
+        let Ok(slot) = slots.0.clone().acquire_owned().await else {
             return;
         };
         let clipboard = clipboard.clone();
@@ -955,6 +1007,16 @@ pub fn new_local_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     create_unique_dir(parent, name)
 }
 
+/// A path in `parent` for a file another computer calls `name`, numbered if
+/// the name is taken.
+pub fn free_path(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    check_name(name)?;
+    (0..1000)
+        .map(|attempt| numbered(parent, name, attempt))
+        .find(|path| !exists(path))
+        .ok_or_else(|| "too many files with that name".into())
+}
+
 /// Download what is in a folder into `into`, without following links. Files
 /// that are already there stay as they are, so this can be repeated to finish
 /// what was interrupted.
@@ -1107,7 +1169,12 @@ mod tests {
     #[tokio::test]
     async fn files_go_both_ways_without_replacing_anything() {
         let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), FILES, None));
+        let serving = tokio::spawn(serve(
+            host.connection.clone(),
+            FILES,
+            None,
+            Slots::default(),
+        ));
         let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let content: Vec<u8> = (0..700_000u32).map(|i| i as u8).collect();
         let source = here.path().join("报告 v1.txt");
@@ -1157,7 +1224,12 @@ mod tests {
     #[tokio::test]
     async fn folders_go_both_ways_without_following_links() {
         let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), FILES, None));
+        let serving = tokio::spawn(serve(
+            host.connection.clone(),
+            FILES,
+            None,
+            Slots::default(),
+        ));
         let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let project = here.path().join("project");
         std::fs::create_dir_all(project.join("src/empty")).unwrap();
@@ -1207,7 +1279,12 @@ mod tests {
     #[tokio::test]
     async fn copied_files_reach_the_other_clipboard() {
         let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), FILES, None));
+        let serving = tokio::spawn(serve(
+            host.connection.clone(),
+            FILES,
+            None,
+            Slots::default(),
+        ));
         let here = tempfile::tempdir().unwrap();
         let folder = here.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
@@ -1239,10 +1316,43 @@ mod tests {
     #[tokio::test]
     async fn files_are_refused_unless_the_host_allows_them() {
         let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), Rights::default(), None));
+        let serving = tokio::spawn(serve(
+            host.connection.clone(),
+            Rights::default(),
+            None,
+            Slots::default(),
+        ));
         let error = list_remote(&controller.connection, None).await.unwrap_err();
         assert_eq!(error, FILES_DISABLED);
         serving.abort();
+    }
+
+    #[test]
+    fn offers_describe_what_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("give")).unwrap();
+        std::fs::write(dir.path().join("one.txt"), "1").unwrap();
+        let entries = describe_offer(
+            ["give", "one.txt", "missing"]
+                .map(|n| dir.path().join(n))
+                .into(),
+        );
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.dir, e.size))
+            .collect();
+        assert_eq!(seen, [("give", true, 0), ("one.txt", false, 1)]);
+    }
+
+    #[test]
+    fn names_from_the_host_stay_in_the_chosen_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name| free_path(dir.path(), name);
+        std::fs::write(path("a.txt").unwrap(), "").unwrap();
+        assert_eq!(path("a.txt").unwrap(), dir.path().join("a (1).txt"));
+        for bad in ["../a", "..", "a/b", "C:\\x", ""] {
+            assert!(path(bad).is_err(), "{bad}");
+        }
     }
 
     async fn put(
@@ -1280,7 +1390,12 @@ mod tests {
     #[tokio::test]
     async fn interrupted_transfers_continue_where_they_stopped() {
         let (controller, host, _endpoints) = connected_pair().await;
-        tokio::spawn(serve(host.connection.clone(), FILES, None));
+        tokio::spawn(serve(
+            host.connection.clone(),
+            FILES,
+            None,
+            Slots::default(),
+        ));
         let connection = &controller.connection;
         let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let dir = there.path().to_str().unwrap();
@@ -1352,7 +1467,12 @@ mod tests {
     #[tokio::test]
     async fn taken_names_are_handled_as_asked() {
         let (controller, host, _endpoints) = connected_pair().await;
-        tokio::spawn(serve(host.connection.clone(), FILES, None));
+        tokio::spawn(serve(
+            host.connection.clone(),
+            FILES,
+            None,
+            Slots::default(),
+        ));
         let connection = &controller.connection;
         let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let dir = there.path().to_str().unwrap();
@@ -1407,7 +1527,12 @@ mod tests {
     #[tokio::test]
     async fn entries_can_be_renamed_and_deleted() {
         let (controller, host, _endpoints) = connected_pair().await;
-        tokio::spawn(serve(host.connection.clone(), FILES, None));
+        tokio::spawn(serve(
+            host.connection.clone(),
+            FILES,
+            None,
+            Slots::default(),
+        ));
         let connection = &controller.connection;
         let there = tempfile::tempdir().unwrap();
         let dir = there.path().to_str().unwrap().to_string();

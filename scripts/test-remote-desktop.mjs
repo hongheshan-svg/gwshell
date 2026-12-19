@@ -10,7 +10,12 @@ function loadTs(rel) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   const m = { exports: {} };
-  new Function('exports', 'require', 'module', js)(m.exports, () => ({}), m);
+  new Function('exports', 'require', 'module', js)(
+    m.exports,
+    // Modules next to this one are real; everything else is left out.
+    (name) => (name.startsWith('./') ? loadTs(path.join(path.dirname(rel), `${name}.ts`)) : {}),
+    m,
+  );
   return m.exports;
 }
 
@@ -155,11 +160,7 @@ const { parsePrefs, parseRules, bitrateFor, retryDelay, DEFAULT_PREFS } = loadTs
 assert.deepEqual(parsePrefs(null), DEFAULT_PREFS);
 assert.deepEqual(parsePrefs('not json'), DEFAULT_PREFS);
 const saved = { display: 3, fps: 90, bitrateKbps: 8000, maxEdge: 2560, actualSize: true };
-assert.deepEqual(parsePrefs(JSON.stringify(saved)), {
-  ...saved,
-  display: null,
-  lockAtEnd: false,
-});
+assert.deepEqual(parsePrefs(JSON.stringify(saved)), { ...DEFAULT_PREFS, ...saved, display: null });
 assert.deepEqual(parsePrefs('{"fps":7,"bitrateKbps":1e9,"maxEdge":5}'), DEFAULT_PREFS);
 assert.equal(bitrateFor({ bitrateKbps: null, maxEdge: 1920 }), 15_000);
 assert.equal(bitrateFor({ bitrateKbps: 3000, maxEdge: 1920 }), 3000);
@@ -207,3 +208,51 @@ assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'B'), screen(2, 'A')]).id, 1
 assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'B'), screen(2, 'B')]).id, 2);
 assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'A')]), undefined);
 console.log('remote window and drawing tests passed');
+
+const { actionFor, DEFAULT_SHORTCUTS, isShortcut, parseShortcuts } = loadTs(
+  'src/lib/remoteDesktop/shortcuts.ts',
+);
+const chord = { ctrlKey: true, altKey: true, shiftKey: true, metaKey: false };
+assert.equal(actionFor({ ...chord, code: 'KeyF' }, DEFAULT_SHORTCUTS), 'fullscreen');
+assert.equal(actionFor({ ...chord, metaKey: true, code: 'KeyF' }, DEFAULT_SHORTCUTS), null);
+assert.equal(actionFor({ ...chord, shiftKey: false, code: 'KeyF' }, DEFAULT_SHORTCUTS), null);
+assert.equal(isShortcut(['KeyF']), false, 'typing must not trigger anything');
+assert.equal(isShortcut(['ControlLeft', 'AltLeft']), false);
+const changed = parseShortcuts('{"pen":[],"mini":["KeyM"],"toolbar":["AltLeft","KeyT"]}');
+assert.deepEqual(changed.pen, []);
+assert.deepEqual(changed.mini, DEFAULT_SHORTCUTS.mini, 'one without a modifier is ignored');
+assert.deepEqual(changed.toolbar, ['AltLeft', 'KeyT']);
+assert.deepEqual(parseShortcuts('nonsense'), DEFAULT_SHORTCUTS);
+
+const { nextZoom } = loadTs('src/lib/remoteDesktop/prefs.ts');
+assert.deepEqual([nextZoom(1, -1), nextZoom(1, 1), nextZoom(4, 1)], [1, 1.25, 4]);
+assert.equal(parsePrefs('{"mouseSpeed":99}').mouseSpeed, 1);
+assert.equal(parsePrefs('{"mouseSpeed":2,"relayOnly":true}').relayOnly, true);
+console.log('remote shortcut tests passed');
+
+const { Lasting, smallerEdge } = loadTs('src/lib/remoteDesktop/prefs.ts');
+assert.deepEqual([5120, 3840, 2000, 1280].map(smallerEdge), [3840, 2560, 1920, null]);
+const slow = new Lasting();
+const seconds = (text) => [...text].map((c) => slow.add(c === 'x'));
+assert.equal(seconds('xxxx......').includes(true), false, 'a burst is no reason');
+assert.equal(seconds('xx.x..xx.x').at(-1), true);
+slow.reset();
+assert.equal(slow.add(true), false);
+assert.equal(parsePrefs('{"miniOpacity":0}').miniOpacity, 1, 'it could not be found again');
+assert.equal(parsePrefs('{"miniOpacity":0.5}').miniOpacity, 0.5);
+
+const { dropPoint } = loadTs('src/lib/remoteDesktop/drop.ts');
+assert.deepEqual(dropPoint({ x: 100, y: 40 }, 2, true), { x: 100, y: 40 });
+assert.deepEqual(dropPoint({ x: 100, y: 40 }, 2, false), { x: 50, y: 20 });
+console.log('remote trouble tests passed');
+
+const { parseHistory } = loadTs('src/lib/remoteDesktop/history.ts');
+const past = { id: 'a', name: 'x.txt', upload: true, size: 3, at: 5 };
+assert.deepEqual(parseHistory(JSON.stringify([past, { id: 'b' }, null])), [past]);
+assert.deepEqual(parseHistory('{'), []);
+assert.equal(parsePrefs('{"volume":0}').volume, 0);
+assert.equal(parsePrefs('{"volume":7}').volume, 1);
+assert.equal(retryDelay(0, 'idle', false), null);
+
+const { titleFor } = loadTs('src/lib/remoteDesktop/recording.ts');
+assert.equal(titleFor('PC', new Date(2026, 0, 2, 3, 4, 5)), 'PC 2026-01-02 03.04.05');

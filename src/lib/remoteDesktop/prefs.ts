@@ -10,6 +10,22 @@ export interface VideoPrefs {
   /** One picture pixel per screen pixel instead of fitting the window. */
   actualSize: boolean;
   lockAtEnd: boolean;
+  /** Never connect directly, for networks where the relay is the better way. */
+  relayOnly: boolean;
+  /** Factor for the locked pointer. */
+  mouseSpeed: number;
+  /** The toolbar slides away until the pointer reaches the top edge. */
+  hideToolbar: boolean;
+  /** Network figures stay in view while the toolbar is hidden. */
+  showNetwork: boolean;
+  /** Never HEVC, for decoders that struggle with it. */
+  h264Only: boolean;
+  /** Send Command as Command and Control as Control, whatever the system. */
+  keepModifiers: boolean;
+  /** Of the mini window; 1 is solid. */
+  miniOpacity: number;
+  /** Of the host's sound here, up to 1. */
+  volume: number;
 }
 
 export const DEFAULT_PREFS: VideoPrefs = {
@@ -19,7 +35,17 @@ export const DEFAULT_PREFS: VideoPrefs = {
   maxEdge: 0,
   actualSize: false,
   lockAtEnd: false,
+  relayOnly: false,
+  mouseSpeed: 1,
+  hideToolbar: false,
+  showNetwork: false,
+  h264Only: false,
+  keepModifiers: false,
+  miniOpacity: 1,
+  volume: 1,
 };
+
+export const MIN_OPACITY = 0.2;
 
 export const prefsKey = (sessionId: string) => `gwshell-remote-prefs-${sessionId}`;
 
@@ -50,7 +76,8 @@ export function parsePrefs(json: string | null): VideoPrefs {
   } catch {
     // Damaged: start afresh.
   }
-  const { fps, bitrateKbps, maxEdge, actualSize, lockAtEnd } = saved;
+  const { fps, bitrateKbps, maxEdge, actualSize, lockAtEnd, mouseSpeed, miniOpacity, volume } =
+    saved;
   const mbps = typeof bitrateKbps === 'number' ? bitrateKbps / 1000 : NaN;
   return {
     // Displays are numbered anew on every connection.
@@ -60,6 +87,21 @@ export function parsePrefs(json: string | null): VideoPrefs {
     maxEdge: SIZES.find((s) => s.maxEdge === maxEdge)?.maxEdge ?? DEFAULT_PREFS.maxEdge,
     actualSize: actualSize === true,
     lockAtEnd: lockAtEnd === true,
+    relayOnly: saved.relayOnly === true,
+    mouseSpeed:
+      typeof mouseSpeed === 'number' && mouseSpeed >= 0.25 && mouseSpeed <= 4
+        ? mouseSpeed
+        : DEFAULT_PREFS.mouseSpeed,
+    hideToolbar: saved.hideToolbar === true,
+    showNetwork: saved.showNetwork === true,
+    h264Only: saved.h264Only === true,
+    keepModifiers: saved.keepModifiers === true,
+    miniOpacity:
+      typeof miniOpacity === 'number' && miniOpacity >= MIN_OPACITY && miniOpacity <= 1
+        ? miniOpacity
+        : DEFAULT_PREFS.miniOpacity,
+    volume:
+      typeof volume === 'number' && volume >= 0 && volume <= 1 ? volume : DEFAULT_PREFS.volume,
   };
 }
 
@@ -70,6 +112,8 @@ const FINAL_ERRORS = new Set([
   'too_many_attempts',
   'declined',
   'no_answer',
+  'taken_over',
+  'idle',
   'host_unverified',
   'no_decoder',
   'session not found',
@@ -87,6 +131,39 @@ export function retryDelay(
   if (error !== null && FINAL_ERRORS.has(error)) return null;
   if (attempt >= (restarting ? 40 : 10)) return null;
   return Math.min(1000 * 2 ** attempt, 10_000);
+}
+
+/** The next smaller size for a picture, or null if it is small enough. */
+export function smallerEdge(longEdge: number): number | null {
+  return SIZES.find(({ maxEdge }) => maxEdge >= 1280 && maxEdge < longEdge)?.maxEdge ?? null;
+}
+
+const WINDOW = 10;
+const LIMIT = 5;
+
+/**
+ * Tells trouble that lasts from a hiccup: a decoder that is too slow from one
+ * catching up after a burst. It has to show in half of the last ten seconds.
+ */
+export class Lasting {
+  private seconds: boolean[] = [];
+
+  add(trouble: boolean): boolean {
+    this.seconds = [...this.seconds.slice(1 - WINDOW), trouble];
+    return this.seconds.filter(Boolean).length >= LIMIT;
+  }
+
+  reset() {
+    this.seconds = [];
+  }
+}
+
+/** Steps for enlarging the picture; 1 is how it fits without. */
+export const ZOOMS = [1, 1.25, 1.5, 2, 3, 4];
+
+export function nextZoom(zoom: number, by: 1 | -1): number {
+  const at = ZOOMS.indexOf(zoom) + by;
+  return ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, at))];
 }
 
 export interface ForwardRule {

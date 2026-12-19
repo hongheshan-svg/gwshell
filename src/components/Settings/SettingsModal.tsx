@@ -289,6 +289,19 @@ export const SettingsModal: React.FC = () => {
                       onChange={(v) => u('quakeHotkey', v)}
                     />
                   </Row>
+                  <Row label={t('settings_boss_enabled')} desc={t('settings_boss_hint')}>
+                    <Toggle
+                      value={settings.bossKeyEnabled}
+                      onChange={(v) => u('bossKeyEnabled', v)}
+                    />
+                  </Row>
+                  <Row label={t('settings_boss_key')}>
+                    <HotkeyRecorder
+                      value={settings.bossKey}
+                      disabled={!settings.bossKeyEnabled}
+                      onChange={(v) => u('bossKey', v)}
+                    />
+                  </Row>
                 </div>
               </div>
             )}

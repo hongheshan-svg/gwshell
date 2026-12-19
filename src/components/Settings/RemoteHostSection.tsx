@@ -3,12 +3,14 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { TranslationKeys } from '../../i18n';
-import { Row, SectionTitle, Toggle } from './SettingsControls';
+import { RemoteLog } from './RemoteLog';
+import { Row, SectionTitle, Sel, Toggle } from './SettingsControls';
 
 const SERVICE_ERRORS: Record<string, TranslationKeys> = {
   elevation_declined: 'remote_unattended_declined',
   service_setup_failed: 'remote_unattended_failed',
   password_looks_temporary: 'remote_host_password_digits',
+  being_controlled: 'remote_host_guarded',
 };
 
 interface HostStatus {
@@ -26,8 +28,20 @@ interface HostStatus {
   unattended: boolean;
   temporary: boolean;
   ask_first: boolean;
+  quit_on_close: boolean;
+  lock_app: boolean;
+  idle_minutes: number;
+  lock_at_end: boolean;
+  /** Somebody controls this computer, so there is nothing to see or change. */
+  guarded: boolean;
   temporary_password: string | null;
-  service: { supported: boolean; installed: boolean; running: boolean; outdated: boolean };
+  service: {
+    supported: boolean;
+    installed: boolean;
+    running: boolean;
+    outdated: boolean;
+    controlled: boolean;
+  };
 }
 
 type HostOptions = Pick<
@@ -40,13 +54,21 @@ type HostOptions = Pick<
   | 'unattended'
   | 'temporary'
   | 'ask_first'
+  | 'quit_on_close'
+  | 'lock_app'
+  | 'idle_minutes'
+  | 'lock_at_end'
 >;
+type Switch = Exclude<keyof HostOptions, 'idle_minutes'>;
 
 interface Servers {
   relay: string;
   lookup: string;
   proxy: string;
 }
+
+const SERVICE_POLL_MS = 2000;
+const IDLE_CHOICES = [0, 10, 30, 60, 120];
 
 /** Both computers need the same servers here. */
 const RemoteServers: React.FC = () => {
@@ -70,6 +92,7 @@ const RemoteServers: React.FC = () => {
       const error = String(e);
       if (error === 'bad_server_address') setMessage(t('remote_servers_bad'));
       else if (error === 'bad_proxy_address') setMessage(t('remote_proxy_bad'));
+      else if (error === 'being_controlled') setMessage(t('remote_host_guarded'));
       else setMessage(error);
     } finally {
       setBusy(false);
@@ -107,6 +130,35 @@ const RemoteServers: React.FC = () => {
   );
 };
 
+/** Without it, a restart leaves this computer out of reach. */
+const AutostartRow: React.FC = () => {
+  const { t } = useTranslation();
+  const [on, setOn] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(() => {
+    invoke<boolean>('autostart_enabled')
+      .then(setOn)
+      .catch((e) => setError(String(e)));
+  }, []);
+  useEffect(refresh, [refresh]);
+
+  const change = async (wanted: boolean) => {
+    setError(null);
+    try {
+      await invoke('autostart_set', { on: wanted });
+    } catch (e) {
+      setError(String(e));
+    }
+    refresh();
+  };
+  return (
+    <Row label={t('remote_autostart')} desc={error ?? t('remote_autostart_desc')}>
+      <Toggle value={on === true} onChange={(wanted) => void change(wanted)} />
+    </Row>
+  );
+};
+
 /** Lets other devices control this computer. Off until the user turns it on. */
 export const RemoteHostSection: React.FC = () => {
   const { t } = useTranslation();
@@ -115,12 +167,24 @@ export const RemoteHostSection: React.FC = () => {
   const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [vault, setVault] = useState(false);
+  useEffect(() => {
+    invoke<boolean>('vault_is_enabled').then(setVault, console.error);
+  }, []);
 
   const refresh = useCallback(() => {
     invoke<HostStatus>('remote_host_status')
       .then(setStatus)
       .catch((e) => setError(String(e)));
   }, []);
+
+  // The service has no way to tell this window that somebody came.
+  const served = status?.service.running === true;
+  useEffect(() => {
+    if (!served) return;
+    const timer = setInterval(refresh, SERVICE_POLL_MS);
+    return () => clearInterval(timer);
+  }, [served, refresh]);
 
   useEffect(() => {
     refresh();
@@ -148,7 +212,7 @@ export const RemoteHostSection: React.FC = () => {
 
   const configure = (patch: Partial<HostOptions>, newPassword: string | null = null) => {
     const { enabled, sync_clipboard, allow_files, allow_shell, keep_awake, unattended } = status;
-    const { temporary, ask_first } = status;
+    const { temporary, ask_first, quit_on_close, lock_app, idle_minutes, lock_at_end } = status;
     const options: HostOptions = {
       enabled,
       sync_clipboard,
@@ -158,11 +222,15 @@ export const RemoteHostSection: React.FC = () => {
       unattended,
       temporary,
       ask_first,
+      quit_on_close,
+      lock_app,
+      idle_minutes,
+      lock_at_end,
       ...patch,
     };
     return run(() => invoke('remote_host_configure', { options, password: newPassword }));
   };
-  const option = (name: keyof HostOptions, label: TranslationKeys, desc: TranslationKeys) => (
+  const option = (name: Switch, label: TranslationKeys, desc: TranslationKeys) => (
     <Row label={t(label)} desc={t(desc)}>
       <Toggle
         value={status[name]}
@@ -172,6 +240,23 @@ export const RemoteHostSection: React.FC = () => {
       />
     </Row>
   );
+  if (status.guarded) {
+    return (
+      <>
+        <SectionTitle>{t('remote_host_title')}</SectionTitle>
+        {status.service.controlled ? (
+          <>
+            <div className="settings-desc">{t('remote_host_guarded_service')}</div>
+            {option('enabled', 'remote_host_enable', 'remote_host_enable_desc')}
+          </>
+        ) : (
+          <div className="settings-desc">{t('remote_host_guarded')}</div>
+        )}
+        {error && <div className="settings-desc">{error}</div>}
+        <RemoteLog guarded={status.guarded} />
+      </>
+    );
+  }
   const missing = !status.permissions.screen || !status.permissions.input;
 
   return (
@@ -244,6 +329,40 @@ export const RemoteHostSection: React.FC = () => {
           {option('allow_files', 'remote_host_files', 'remote_host_files_desc')}
           {option('allow_shell', 'remote_host_shell', 'remote_host_shell_desc')}
           {option('keep_awake', 'remote_host_awake', 'remote_host_awake_desc')}
+          {option('lock_at_end', 'remote_host_lock_at_end', 'remote_host_lock_at_end_desc')}
+          {!status.unattended && (
+            <Row label={t('remote_host_idle')} desc={t('remote_host_idle_desc')}>
+              <Sel
+                value={String(status.idle_minutes)}
+                options={IDLE_CHOICES.map((minutes) => ({
+                  value: String(minutes),
+                  label: minutes
+                    ? t('remote_log_minutes', { count: minutes })
+                    : t('remote_host_idle_never'),
+                }))}
+                onChange={(minutes) => {
+                  if (!busy) void configure({ idle_minutes: Number(minutes) });
+                }}
+              />
+            </Row>
+          )}
+          <AutostartRow />
+          {!status.unattended &&
+            option(
+              'lock_app',
+              'remote_host_lock_app',
+              vault ? 'remote_host_lock_app_desc' : 'remote_host_lock_app_needs',
+            )}
+          {!status.unattended && (
+            <Row label={t('remote_host_tray')} desc={t('remote_host_tray_desc')}>
+              <Toggle
+                value={!status.quit_on_close}
+                onChange={(stay) => {
+                  if (!busy) void configure({ quit_on_close: !stay });
+                }}
+              />
+            </Row>
+          )}
           {status.service.supported && (
             <Row label={t('remote_unattended')} desc={t('remote_unattended_desc')}>
               {status.service.installed && (status.service.outdated || !status.service.running) && (
@@ -295,6 +414,7 @@ export const RemoteHostSection: React.FC = () => {
           {error ?? status.error}
         </div>
       )}
+      <RemoteLog guarded={status.guarded} />
       <RemoteServers />
     </>
   );

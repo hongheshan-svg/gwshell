@@ -3,7 +3,9 @@ import { useTranslation } from 'react-i18next';
 import { Maximize2 } from 'lucide-react';
 import { RemoteView } from '../../lib/remoteDesktop/view';
 import type { ViewSetup } from '../../lib/remoteDesktop/windows';
-import { PenTools, type Pen } from './RemotePen';
+import { loadShortcuts, type Action } from '../../lib/remoteDesktop/shortcuts';
+import { PenTools } from './RemotePen';
+import { DEFAULT_PEN, type Pen } from '../../lib/remoteDesktop/strokes';
 import { RemoteStage } from './RemoteStage';
 import '../../styles/theme.css';
 import '../../styles/remote.css';
@@ -14,6 +16,7 @@ export const RemoteViewWindow: React.FC<{ setup: ViewSetup }> = ({ setup }) => {
   const [view] = useState(() => new RemoteView(setup));
   const state = useSyncExternalStore(view.subscribe, view.snapshot);
   const stageRef = useRef<HTMLDivElement>(null);
+  const [shortcuts] = useState(loadShortcuts);
   const [pen, setPen] = useState<Pen | null>(null);
 
   useEffect(() => {
@@ -25,6 +28,11 @@ export const RemoteViewWindow: React.FC<{ setup: ViewSetup }> = ({ setup }) => {
   const toggleFullscreen = () => {
     if (document.fullscreenElement) void document.exitFullscreen();
     else void document.documentElement.requestFullscreen();
+  };
+
+  const act = (action: Action) => {
+    if (action === 'fullscreen') toggleFullscreen();
+    else if (action === 'pen' && setup.notes) setPen(pen ? null : DEFAULT_PEN);
   };
 
   return (
@@ -52,7 +60,9 @@ export const RemoteViewWindow: React.FC<{ setup: ViewSetup }> = ({ setup }) => {
         actualSize={false}
         label={setup.display.name}
         pen={pen}
+        shortcuts={shortcuts}
         send={view.send}
+        onAction={act}
       />
       {(state.view === null || !state.hasPicture) && (
         <div className="remote-overlay">

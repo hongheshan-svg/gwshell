@@ -19,6 +19,7 @@ import {
 import { useAppStore } from './stores/appStore';
 import { useSettingsEffects } from './hooks/useSettingsEffects';
 import { useAppBoot } from './hooks/useAppBoot';
+import { useBossKey } from './hooks/useBossKey';
 import i18n from './i18n';
 import './styles/theme.css';
 import './styles/global.css';
@@ -60,6 +61,9 @@ const AppMenu = lazy(() =>
 const UpdateChecker = lazy(() =>
   import('./components/UpdateChecker/UpdateChecker').then((m) => ({ default: m.UpdateChecker })),
 );
+const RemoteVisitor = lazy(() =>
+  import('./components/RemoteDesktop/RemoteVisitor').then((m) => ({ default: m.RemoteVisitor })),
+);
 const RemoteConsent = lazy(() =>
   import('./components/RemoteDesktop/RemoteConsent').then((m) => ({ default: m.RemoteConsent })),
 );
@@ -82,6 +86,7 @@ const GroupDefaultsModal = lazy(() =>
 function App() {
   useSettingsEffects();
   useAppBoot();
+  useBossKey();
 
   const {
     tabs,
@@ -167,6 +172,9 @@ function App() {
   return (
     <I18nextProvider i18n={i18n}>
       {vaultLocked && <UnlockScreen />}
+      <Suspense fallback={null}>
+        <RemoteVisitor />
+      </Suspense>
       <div className="app-root">
         <TitleBar />
         <div className={`app-layout${sidebarCollapsed ? ' app-layout--sidebar-collapsed' : ''}`}>

@@ -1,17 +1,10 @@
 import React, { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Eraser, Pencil } from 'lucide-react';
+import { DEFAULT_PEN, type Pen } from '../../lib/remoteDesktop/strokes';
 import { pointerPosition, type RemoteMessage } from '../../lib/remoteDesktop/input';
 
-export interface Pen {
-  /** 0xRRGGBB. */
-  color: number;
-  /** As a fraction of the display's width. */
-  width: number;
-}
-
 const COLORS = [0xef4444, 0xfacc15, 0x22c55e, 0x3b82f6, 0xffffff];
-const PEN_WIDTH = 0.003;
 const SEND_EVERY_MS = 30;
 /** Until the picture surely shows the stroke itself. */
 const ECHO_MS = 700;
@@ -162,7 +155,7 @@ export const PenTools: React.FC<{
         type="button"
         disabled={disabled}
         aria-pressed={pen !== null}
-        onClick={() => onChange(pen ? null : { color: COLORS[0], width: PEN_WIDTH })}
+        onClick={() => onChange(pen ? null : DEFAULT_PEN)}
         title={t(disabled ? 'remote_pen_unavailable' : 'remote_pen')}
       >
         <Pencil size={14} />

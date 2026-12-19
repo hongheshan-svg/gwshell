@@ -23,6 +23,16 @@ pub struct Link {
     pub peer_name: String,
     /// Opened with a one-time password.
     pub temporary: bool,
+    pub wish: Wish,
+}
+
+/// What to do about someone who controls the host already.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Wish {
+    /// Replace them.
+    pub take_over: bool,
+    /// Only look, next to them.
+    pub watch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +65,7 @@ pub async fn connect(
     host: EndpointAddr,
     password: &str,
     device_name: &str,
+    wish: Wish,
 ) -> Result<Link, LinkError> {
     let connection = bounded(DIAL_TIMEOUT, "connecting", async {
         endpoint
@@ -66,7 +77,7 @@ pub async fn connect(
     let result = bounded(
         HANDSHAKE_TIMEOUT,
         "authentication",
-        authenticate_to_host(endpoint, connection.clone(), password, device_name),
+        authenticate_to_host(endpoint, connection.clone(), password, device_name, wish),
     )
     .await;
     if result.is_err() {
@@ -80,6 +91,7 @@ async fn authenticate_to_host(
     connection: Connection,
     password: &str,
     device_name: &str,
+    wish: Wish,
 ) -> Result<Link, LinkError> {
     let (mut tx, mut rx) = connection
         .open_bi()
@@ -95,6 +107,8 @@ async fn authenticate_to_host(
         device_name: device_name.to_string(),
         pake: exchange.message().to_vec(),
         temporary,
+        take_over: wish.take_over,
+        watch: wish.watch,
     };
     write_message(&mut tx, &hello).await?;
 
@@ -113,6 +127,7 @@ async fn authenticate_to_host(
             control_rx: rx,
             peer_name: device_name,
             temporary,
+            wish,
         }),
         Handshake::Accepted { .. } => Err(LinkError::HostUnverified),
         Handshake::Rejected { reason } => Err(LinkError::Rejected(reason)),
@@ -161,6 +176,8 @@ async fn authenticate_controller(
         device_name: peer_name,
         pake,
         temporary,
+        take_over,
+        watch,
     } = read_message(&mut rx, MAX_HANDSHAKE_LEN).await?
     else {
         return Err(LinkError::Failed("expected hello".into()));
@@ -204,6 +221,7 @@ async fn authenticate_controller(
         control_rx: rx,
         peer_name,
         temporary,
+        wish: Wish { take_over, watch },
     })
 }
 
@@ -211,6 +229,20 @@ async fn reject(tx: &mut SendStream, reason: RejectReason) -> LinkError {
     let _ = write_message(tx, &Handshake::Rejected { reason }).await;
     let _ = tx.finish();
     LinkError::Rejected(reason)
+}
+
+/// Why the host ended a session in favour of another controller.
+pub const TAKEN_OVER: &[u8] = b"taken_over";
+
+/// Why the host ended a session in which nothing happened for long.
+pub const IDLE: &[u8] = b"idle";
+
+/// Whether the other side ended the connection, and for this reason.
+pub fn is_closed_for(connection: &Connection, reason: &[u8]) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(ConnectionError::ApplicationClosed(close)) if close.reason == reason
+    )
 }
 
 /// Whether the connection was lost, instead of being closed by either side.
@@ -304,7 +336,13 @@ pub mod tests {
         let controller = local_endpoint().await;
         let addr = loopback_addr(&host);
         let (connected, accepted) = tokio::join!(
-            connect(&controller, addr, controller_pw, "controller"),
+            connect(
+                &controller,
+                addr,
+                controller_pw,
+                "controller",
+                Wish::default()
+            ),
             async {
                 let connection = host.accept().await.unwrap().await.unwrap();
                 accept(&host, connection, |_, _| host_pw.into(), "host", &limiter).await

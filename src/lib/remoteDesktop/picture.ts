@@ -19,6 +19,10 @@ export class RemotePicture {
   private latest: VideoFrame | null = null;
   private paintScheduled = false;
   private painted = 0;
+  /** The decoder fell behind since the last `tick`. */
+  behind = false;
+  /** Told after every painted picture, while something records. */
+  onFrame: (() => void) | null = null;
 
   constructor(
     private readonly requestKeyframe: () => void,
@@ -31,7 +35,10 @@ export class RemotePicture {
     const expected = this.nextSequence;
     this.nextSequence = (frame.sequence + 1) >>> 0;
     if (expected !== null && expected !== frame.sequence) this.needKeyframe = true;
-    if (this.decoder && this.decoder.decodeQueueSize > MAX_DECODE_QUEUE) this.needKeyframe = true;
+    if (this.decoder && this.decoder.decodeQueueSize > MAX_DECODE_QUEUE) {
+      this.needKeyframe = true;
+      this.behind = true;
+    }
     if (this.needKeyframe && !frame.keyframe) {
       this.askForKeyframe();
       return;
@@ -66,6 +73,7 @@ export class RemotePicture {
     if (this.needKeyframe) this.askForKeyframe();
     const { painted } = this;
     this.painted = 0;
+    this.behind = false;
     return painted;
   }
 
@@ -141,6 +149,7 @@ export class RemotePicture {
       frame.close();
       this.painted += 1;
       this.onPainted();
+      this.onFrame?.();
     });
   }
 }

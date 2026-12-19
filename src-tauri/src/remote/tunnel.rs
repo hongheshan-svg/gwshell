@@ -277,15 +277,26 @@ mod tests {
             shell: true,
             ..Default::default()
         };
-        tokio::spawn(bulk::serve(host.connection.clone(), rights, None));
+        tokio::spawn(bulk::serve(
+            host.connection.clone(),
+            rights,
+            None,
+            Default::default(),
+        ));
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = server.local_addr().unwrap().port();
+        let visits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = visits.clone();
         tokio::spawn(async move {
-            let (mut stream, _) = server.accept().await.unwrap();
-            let mut got = [0; 4];
-            stream.read_exact(&mut got).await.unwrap();
-            got.reverse();
-            stream.write_all(&got).await.unwrap();
+            loop {
+                let (mut stream, _) = server.accept().await.unwrap();
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut got = [0; 4];
+                if stream.read_exact(&mut got).await.is_ok() {
+                    got.reverse();
+                    stream.write_all(&got).await.unwrap();
+                }
+            }
         });
         // Find a free port, then hand it over.
         let spare = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -305,7 +316,11 @@ mod tests {
 
         task.abort();
         let _ = task.await;
-        assert!(TcpStream::connect(("127.0.0.1", local)).await.is_err());
+        // Another test may have been given the port by now, so being able to
+        // connect says nothing; reaching the server would.
+        let _late = TcpStream::connect(("127.0.0.1", local)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(visits.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -315,7 +330,12 @@ mod tests {
             files: true,
             ..Default::default()
         };
-        tokio::spawn(bulk::serve(host.connection.clone(), rights, None));
+        tokio::spawn(bulk::serve(
+            host.connection.clone(),
+            rights,
+            None,
+            Default::default(),
+        ));
         let connection = &controller.connection;
         let port = bulk::connect_port(connection, "127.0.0.1".into(), 1).await;
         assert_eq!(port.err().as_deref(), Some(bulk::SHELL_DISABLED));

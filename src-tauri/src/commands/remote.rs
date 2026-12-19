@@ -1,8 +1,12 @@
 use crate::remote::bulk::{self, Conflict, Listing};
 use crate::remote::host::{self, Permissions};
-use crate::remote::manager::{unlock_key, HostOptions, HostStatus, Request, ViewWindow};
+use crate::remote::log::{self, Visit};
+use crate::remote::manager::{
+    unlock_key, Connecting, HostOptions, HostStatus, Request, ViewWindow, Visitor,
+};
 use crate::remote::notes::Stroke;
 use crate::remote::protocol::Control;
+use crate::remote::saving::{self, Saving};
 use crate::remote::servers::Servers;
 use crate::remote::tunnel::TerminalInput;
 use crate::state::{find_session, AppState};
@@ -80,6 +84,7 @@ pub async fn remote_connect(
     tab_id: String,
     session_id: String,
     password: Option<String>,
+    how: Connecting,
     frames: Channel<InvokeResponseBody>,
     state: State<'_, Arc<AppState>>,
     app_handle: AppHandle,
@@ -109,7 +114,7 @@ pub async fn remote_connect(
             tab_id,
             &code,
             &password,
-            true,
+            how,
             move |message| {
                 let _ = events.emit(&event_name, message);
             },
@@ -559,4 +564,122 @@ pub async fn remote_notes(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<Stroke>, String> {
     Ok(state.remote.notes.strokes(display))
+}
+
+/// Who controls this computer right now.
+#[tauri::command]
+pub async fn remote_host_controller(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<Visitor>, String> {
+    Ok(state.remote.visitor())
+}
+
+/// Offer files and folders of this computer to whoever controls it, if they
+/// have access to files.
+#[tauri::command]
+pub async fn remote_host_offer(
+    paths: Vec<PathBuf>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.remote.offer(paths)
+}
+
+/// Where to put a file the host offers, without replacing anything.
+#[tauri::command]
+pub async fn remote_local_file(parent: PathBuf, name: String) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || bulk::free_path(&parent, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Show a downloaded file or folder in the system's file manager.
+#[tauri::command]
+pub async fn remote_reveal(path: PathBuf) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || tauri_plugin_opener::reveal_item_in_dir(path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// Make the mini window of a session see-through: 1 is solid.
+#[tauri::command]
+pub async fn remote_mini_opacity(
+    tab_id: String,
+    opacity: f64,
+    state: State<'_, Arc<AppState>>,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    let windows = state.remote.windows(&tab_id);
+    let Some(mini) = windows.iter().find(|w| w.mini) else {
+        return Ok(());
+    };
+    let Some(window) = app_handle.get_webview_window(&mini.label) else {
+        return Ok(());
+    };
+    // Any less and it could not be found again.
+    let opacity = if opacity.is_finite() {
+        opacity.clamp(0.2, 1.0)
+    } else {
+        1.0
+    };
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || {
+            if let Err(error) = crate::window::set_opacity(&target, opacity) {
+                eprintln!("[remote] window opacity: {error}");
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Who has been connected to this computer, latest first.
+#[tauri::command]
+pub async fn remote_host_log(state: State<'_, Arc<AppState>>) -> Result<Vec<Visit>, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || log::load(&state.db))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn remote_host_log_clear(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    // Or visitors could remove their own traces.
+    state.remote.check_unguarded().await?;
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || log::clear(&state.db))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Make a file for a screenshot or recording in the user's folder for those.
+#[tauri::command]
+pub async fn remote_save_begin(kind: saving::Kind, title: String) -> Result<Saving, String> {
+    tokio::task::spawn_blocking(move || saving::begin(kind, &title))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// The next piece: raw bytes, with the id in a header.
+#[tauri::command]
+pub async fn remote_save_append(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let id = request.headers().get("saving-id");
+    let id = id
+        .and_then(|id| id.to_str().ok())
+        .ok_or("no id")?
+        .to_string();
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("expected raw data".into());
+    };
+    let data = data.clone();
+    tokio::task::spawn_blocking(move || saving::append(&id, &data))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn remote_save_finish(id: String) -> Result<(), String> {
+    // Closing a file may take a while on a network drive.
+    tokio::task::spawn_blocking(move || saving::finish(&id))
+        .await
+        .map_err(|e| e.to_string())
 }

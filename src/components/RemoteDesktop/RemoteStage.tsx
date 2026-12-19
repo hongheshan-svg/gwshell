@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect } from 'react';
 import {
   keyMessages,
+  LOCAL_MAC,
   pointerPosition,
   wheelLines,
   type RemoteMessage,
 } from '../../lib/remoteDesktop/input';
-import { RemotePen, type Pen } from './RemotePen';
+import { actionFor, type Action, type Shortcuts } from '../../lib/remoteDesktop/shortcuts';
+import type { Pen } from '../../lib/remoteDesktop/strokes';
+import { RemotePen } from './RemotePen';
 
-const LOCAL_MAC = navigator.userAgent.includes('Mac');
 const BUTTONS = ['left', 'middle', 'right', 'back', 'forward'] as const; // eslint-disable-line no-restricted-syntax -- literal tuple
 
 /** A remote picture that takes mouse and keyboard. */
@@ -20,9 +22,23 @@ export const RemoteStage: React.FC<{
   actualSize: boolean;
   label: string;
   pen: Pen | null;
+  shortcuts: Shortcuts;
   send: (message: RemoteMessage) => void;
   onPress?: () => void;
-}> = ({ stageRef, canvas, view, remoteMac, actualSize, label, pen, send, onPress }) => {
+  onAction: (action: Action) => void;
+}> = ({
+  stageRef,
+  canvas,
+  view,
+  remoteMac,
+  actualSize,
+  label,
+  pen,
+  shortcuts,
+  send,
+  onPress,
+  onAction,
+}) => {
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -92,6 +108,13 @@ export const RemoteStage: React.FC<{
   const key = (e: React.KeyboardEvent, down: boolean) => {
     e.preventDefault();
     e.stopPropagation();
+    const action = down ? actionFor(e, shortcuts) : null;
+    if (action) {
+      // The other side has already seen the modifiers go down.
+      send({ t: 'release_all' });
+      if (!e.repeat || action.startsWith('zoom')) onAction(action);
+      return;
+    }
     const event = { code: e.code, down, metaKey: e.metaKey };
     keyMessages(event, LOCAL_MAC, remoteMac).forEach(send);
   };

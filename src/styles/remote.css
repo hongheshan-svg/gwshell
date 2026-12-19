@@ -1,4 +1,5 @@
 .remote-desktop {
+  --remote-bar: 33px;
   position: relative;
   flex: 1;
   min-width: 0;
@@ -51,6 +52,9 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.remote-route {
+  flex: none;
+}
 .remote-notice {
   padding: 5px 10px;
   background: #7c2d12;
@@ -79,7 +83,7 @@
 }
 .remote-overlay {
   position: absolute;
-  inset: 34px 0 0;
+  inset: var(--remote-bar) 0 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -96,7 +100,7 @@
 }
 .remote-files {
   position: absolute;
-  inset: 33px 0 0 auto;
+  inset: var(--remote-bar) 0 0 auto;
   z-index: 2;
   display: flex;
   flex-direction: column;
@@ -105,6 +109,10 @@
   border-left: 1px solid var(--border-color);
   color: var(--text-primary);
   font-size: 12px;
+}
+/* Nothing of the picture may be out of reach behind the panel. */
+.remote-desktop:has(> .remote-files) > .remote-stage {
+  margin-right: min(340px, 50%);
 }
 .remote-files header,
 .remote-files li,
@@ -150,6 +158,17 @@
 .remote-files li > button:first-child:hover {
   background: rgb(128 128 128 / 18%);
 }
+.remote-files ul[hidden] {
+  display: none;
+}
+.remote-files button[aria-pressed='true'] {
+  color: var(--accent);
+}
+.remote-files-empty {
+  flex: 1;
+  padding: 12px;
+  color: var(--text-muted);
+}
 .remote-files small {
   color: var(--text-muted);
 }
@@ -173,11 +192,11 @@
 }
 .remote-menu {
   position: absolute;
-  top: 33px;
+  top: var(--remote-bar);
   right: 0;
   z-index: 3;
   width: min(300px, 100%);
-  max-height: calc(100% - 33px);
+  max-height: calc(100% - var(--remote-bar));
   padding: 8px 12px;
   box-sizing: border-box;
   overflow-y: auto;
@@ -237,8 +256,21 @@
   gap: 6px;
   padding: 4px 10px;
 }
-.remote-terminal header span {
-  flex: 1;
+.remote-terminal header {
+  overflow-x: auto;
+}
+.remote-terminal-tab {
+  display: flex;
+  flex: none;
+  border-radius: 5px;
+  opacity: 0.6;
+}
+.remote-terminal-tab[data-chosen='true'] {
+  background: rgb(128 128 128 / 20%);
+  opacity: 1;
+}
+.remote-terminal .remote-terminal-hide {
+  margin-left: auto;
 }
 .remote-terminal header button {
   border: 0;
@@ -405,4 +437,85 @@
   background: transparent;
   color: inherit;
   font-size: 12px;
+}
+/* A strip stays at the top edge for the pointer to find. */
+.remote-desktop[data-bar-hidden] {
+  --remote-bar: 0px;
+}
+.remote-desktop[data-bar-hidden] > .remote-toolbar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 4;
+  opacity: 0;
+  /* Not moved away: what moves from under the pointer loses its hover. */
+  clip-path: inset(0 0 calc(100% - 8px));
+  transition: opacity 120ms;
+}
+.remote-desktop[data-bar-hidden] > .remote-toolbar:is(:hover, :has(:focus-visible)) {
+  opacity: 1;
+  clip-path: none;
+}
+.remote-network {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 1;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: rgb(0 0 0 / 60%);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.remote-menu-value {
+  flex: none;
+  width: 3em;
+  text-align: right;
+}
+.remote-visitor {
+  position: fixed;
+  right: 16px;
+  bottom: 40px;
+  /* Also above the lock screen: ending a session must always be possible. */
+  z-index: 2147483647;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(420px, calc(100vw - 32px));
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--chrome-bg);
+  box-shadow: var(--shadow-lg);
+  font-size: 12px;
+}
+.remote-visitor span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.remote-visitor button {
+  display: flex;
+  padding: 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+}
+.remote-visitor button:hover {
+  background: var(--hover-bg, rgb(128 128 128 / 20%));
+}
+
+.remote-toolbar .remote-recording {
+  flex: none;
+  width: auto;
+  padding: 0 6px;
+  color: #f05252;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.remote-menu-row .settings-toggle {
+  flex: none;
 }

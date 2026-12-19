@@ -21,6 +21,8 @@ export interface Transfer {
   speed: number;
   status: 'waiting' | 'running' | 'paused' | 'finished' | 'failed';
   error?: string;
+  /** Where a download ends up here. */
+  savedTo?: string;
 }
 
 interface Entry extends Transfer {
@@ -58,6 +60,7 @@ export class Transfers {
   constructor(
     private readonly tabId: string,
     private readonly connected: () => boolean,
+    private readonly onFinished: (transfer: Transfer) => void = () => {},
   ) {}
 
   subscribe = (notify: () => void) => {
@@ -88,6 +91,8 @@ export class Transfers {
       total: null,
       speed: 0,
       status: 'waiting',
+      savedTo:
+        job.kind === 'upload' ? undefined : job.kind === 'download' ? job.localPath : job.into,
       job,
     };
     this.entries = [...this.entries, entry];
@@ -104,6 +109,19 @@ export class Transfers {
   resume(id: string) {
     this.patch(id, { status: 'waiting', error: undefined });
     void this.pump();
+  }
+
+  pauseAll() {
+    // Those waiting first, or the next one would start right away.
+    const active = this.entries.filter((e) => e.status === 'waiting' || e.status === 'running');
+    active.sort((a, b) => Number(a.status === 'running') - Number(b.status === 'running'));
+    active.forEach((e) => this.pause(e.id));
+  }
+
+  resumeAll() {
+    for (const { id, status } of this.entries) {
+      if (status === 'paused' || status === 'failed') this.resume(id);
+    }
   }
 
   /** Cancel it, or take a finished one off the list. */
@@ -168,6 +186,8 @@ export class Transfers {
         await invoke('remote_dir_download', { ...common, remotePath, into });
       }
       this.patch(id, { status: 'finished', speed: 0 });
+      const finished = this.view.find((x) => x.id === id);
+      if (finished) this.onFinished(finished);
     } catch (e) {
       const error = String(e);
       if (error === 'cancelled') {

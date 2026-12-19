@@ -39,6 +39,8 @@ export type RemoteMessage =
       hevc: boolean;
     };
 
+export const LOCAL_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac');
+
 /**
  * Swap Command and Control between a Mac and anything else, so Cmd+C here is
  * Ctrl+C there and the other way round.

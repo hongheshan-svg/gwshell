@@ -8,6 +8,7 @@ interface Request {
   id: number;
   name: string;
   temporary: boolean;
+  watch: boolean;
   /** Milliseconds left to answer. */
   left: number;
 }
@@ -67,12 +68,17 @@ export function RemoteConsent() {
         aria-labelledby="remote-consent-title"
       >
         <div id="remote-consent-title" className="confirm-title">
-          {t('remote_consent_title')}
+          {t(request.watch ? 'remote_consent_watch_title' : 'remote_consent_title')}
         </div>
         <div className="confirm-message">
-          {t(request.temporary ? 'remote_consent_temporary' : 'remote_consent_permanent', {
-            name: request.name,
-          })}
+          {t(
+            request.watch
+              ? 'remote_consent_watch'
+              : request.temporary
+                ? 'remote_consent_temporary'
+                : 'remote_consent_permanent',
+            { name: request.name },
+          )}
         </div>
         <div className="confirm-actions">
           <button type="button" className="confirm-btn" onClick={() => answer(false)}>

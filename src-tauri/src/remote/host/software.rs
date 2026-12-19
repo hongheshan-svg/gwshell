@@ -28,6 +28,17 @@ pub trait Grabber {
     fn grab(&mut self, picture: &mut Picture, wait: Duration) -> Result<bool, String>;
 }
 
+/// How many threads to share the work of a frame between.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
+}
+
+/// Source position of a target line or column in 1/256 pixels.
+fn step(from: usize, to: usize, at: usize) -> usize {
+    let centre = (2 * at + 1) * from * 128 / to;
+    centre.saturating_sub(128).min((from - 1) * 256)
+}
+
 struct Yuv {
     planes: [Vec<u8>; 3],
     width: usize,
@@ -72,57 +83,76 @@ impl Yuv {
             return;
         }
         let (width, height) = (self.width, self.height);
-        let native = picture.width == width && picture.height == height;
-        // Source position of each target column in 1/256 pixels.
-        let step = |from: usize, to: usize, at: usize| {
-            let centre = (2 * at + 1) * from * 128 / to;
-            centre.saturating_sub(128).min((from - 1) * 256)
-        };
         let columns: Vec<usize> = (0..width).map(|x| step(picture.width, width, x)).collect();
-        let mut row = vec![[0i32; 3]; width];
-        let mut chroma = vec![[0i32; 3]; width / 2];
-        for y in 0..height {
-            if native {
-                let start = y * picture.stride;
-                let source = picture.pixels[start..start + width * 4].chunks_exact(4);
-                for (out, p) in row.iter_mut().zip(source) {
-                    *out = [i32::from(p[0]), i32::from(p[1]), i32::from(p[2])];
-                }
-            } else {
-                let sy = step(picture.height, height, y);
-                let (y0, fy) = (sy / 256, (sy % 256) as i32);
-                let y1 = (y0 + 1).min(picture.height - 1);
-                let (top, bottom) = (y0 * picture.stride, y1 * picture.stride);
-                for (out, &sx) in row.iter_mut().zip(&columns) {
-                    let (x0, fx) = (sx / 256, (sx % 256) as i32);
-                    let x1 = (x0 + 1).min(picture.width - 1);
-                    for (c, value) in out.iter_mut().enumerate() {
-                        let at =
-                            |line: usize, x: usize| i32::from(picture.pixels[line + x * 4 + c]);
-                        let upper = at(top, x0) * (256 - fx) + at(top, x1) * fx;
-                        let lower = at(bottom, x0) * (256 - fx) + at(bottom, x1) * fx;
-                        *value = (upper * (256 - fy) + lower * fy + 32768) >> 16;
-                    }
+        // Bands of whole pairs of lines, as two of them share their colours.
+        let pairs = (height / 2).div_ceil(threads()).max(1);
+        let [luma, blue, red] = &mut self.planes;
+        let bands = luma
+            .chunks_mut(pairs * 2 * width)
+            .zip(blue.chunks_mut(pairs * (width / 2)))
+            .zip(red.chunks_mut(pairs * (width / 2)));
+        std::thread::scope(|scope| {
+            for (index, ((luma, blue), red)) in bands.enumerate() {
+                let columns = &columns;
+                let first = index * pairs * 2;
+                scope.spawn(move || convert(picture, columns, (first, height), [luma, blue, red]));
+            }
+        });
+    }
+}
+
+/// Convert the lines from `first` on that fit into `planes`, of `height` in
+/// all.
+fn convert(
+    picture: &Picture,
+    columns: &[usize],
+    (first, height): (usize, usize),
+    [all_luma, blue, red]: [&mut [u8]; 3],
+) {
+    let width = columns.len();
+    let native = picture.width == width && picture.height == height;
+    let mut row = vec![[0i32; 3]; width];
+    let mut chroma = vec![[0i32; 3]; width / 2];
+    for (index, luma) in all_luma.chunks_exact_mut(width).enumerate() {
+        let y = first + index;
+        if native {
+            let start = y * picture.stride;
+            let source = picture.pixels[start..start + width * 4].chunks_exact(4);
+            for (out, p) in row.iter_mut().zip(source) {
+                *out = [i32::from(p[0]), i32::from(p[1]), i32::from(p[2])];
+            }
+        } else {
+            let sy = step(picture.height, height, y);
+            let (y0, fy) = (sy / 256, (sy % 256) as i32);
+            let y1 = (y0 + 1).min(picture.height - 1);
+            let (top, bottom) = (y0 * picture.stride, y1 * picture.stride);
+            for (out, &sx) in row.iter_mut().zip(columns) {
+                let (x0, fx) = (sx / 256, (sx % 256) as i32);
+                let x1 = (x0 + 1).min(picture.width - 1);
+                for (c, value) in out.iter_mut().enumerate() {
+                    let at = |line: usize, x: usize| i32::from(picture.pixels[line + x * 4 + c]);
+                    let upper = at(top, x0) * (256 - fx) + at(top, x1) * fx;
+                    let lower = at(bottom, x0) * (256 - fx) + at(bottom, x1) * fx;
+                    *value = (upper * (256 - fy) + lower * fy + 32768) >> 16;
                 }
             }
-            let luma = &mut self.planes[0][y * width..(y + 1) * width];
-            for (out, [b, g, r]) in luma.iter_mut().zip(&row) {
-                *out = ((47 * r + 157 * g + 16 * b + 4224) >> 8) as u8;
+        }
+        for (out, [b, g, r]) in luma.iter_mut().zip(&row) {
+            *out = ((47 * r + 157 * g + 16 * b + 4224) >> 8) as u8;
+        }
+        if y % 2 == 0 {
+            chroma.fill([0; 3]);
+        }
+        for (sum, pair) in chroma.iter_mut().zip(row.chunks_exact(2)) {
+            for c in 0..3 {
+                sum[c] += pair[0][c] + pair[1][c];
             }
-            if y % 2 == 0 {
-                chroma.fill([0; 3]);
-            }
-            for (sum, pair) in chroma.iter_mut().zip(row.chunks_exact(2)) {
-                for c in 0..3 {
-                    sum[c] += pair[0][c] + pair[1][c];
-                }
-            }
-            if y % 2 == 1 {
-                let line = y / 2 * (width / 2);
-                for (x, [b, g, r]) in chroma.iter().enumerate() {
-                    self.planes[1][line + x] = ((-26 * r - 86 * g + 112 * b + 131_584) >> 10) as u8;
-                    self.planes[2][line + x] = ((112 * r - 102 * g - 10 * b + 131_584) >> 10) as u8;
-                }
+        }
+        if y % 2 == 1 {
+            let line = index / 2 * (width / 2);
+            for (x, [b, g, r]) in chroma.iter().enumerate() {
+                blue[line + x] = ((-26 * r - 86 * g + 112 * b + 131_584) >> 10) as u8;
+                red[line + x] = ((112 * r - 102 * g - 10 * b + 131_584) >> 10) as u8;
             }
         }
     }
@@ -232,6 +262,47 @@ fn set_bitrate(encoder: &mut Encoder, kbps: u32) {
     }
 }
 
+fn encoder(config: EncoderConfig) -> Result<Encoder, String> {
+    let settings = H264Config::new()
+        .bitrate(BitRate::from_bps(config.bitrate_kbps * 1000))
+        .max_frame_rate(FrameRate::from_hz(config.fps as f32))
+        .usage_type(UsageType::ScreenContentRealTime)
+        .rate_control_mode(RateControlMode::Bitrate)
+        .intra_frame_period(IntraFramePeriod::auto())
+        .num_threads(threads() as u16)
+        // The gate decides what to skip; the encoder must not.
+        .skip_frames(false)
+        .vui(VuiConfig::bt709());
+    let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), settings)
+        .map_err(|e| e.to_string())?;
+    // It is only set up by its first picture, which nobody gets to see.
+    encoder
+        .encode(&Yuv::new(config.width as usize, config.height as usize))
+        .map_err(|e| e.to_string())?;
+    share_out(&mut encoder);
+    Ok(encoder)
+}
+
+/// Cut pictures into slices, as a thread can only work on one of its own. The
+/// wrapper has no setting for it.
+fn share_out(encoder: &mut Encoder) {
+    let mut params = openh264_sys2::SEncParamExt::default();
+    let option = openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT;
+    // SAFETY: this option takes a pointer to SEncParamExt, which outlives the
+    // calls. A refusal leaves one slice, which is only slower.
+    unsafe {
+        let api = encoder.raw_api();
+        if api.get_option(option, std::ptr::from_mut(&mut params).cast()) != 0 {
+            return;
+        }
+        params.iMultipleThreadIdc = threads() as u16;
+        let slices = &mut params.sSpatialLayers[0].sSliceArgument;
+        slices.uiSliceMode = openh264_sys2::SM_FIXEDSLCNUM_SLICE;
+        slices.uiSliceNum = threads() as u32;
+        api.set_option(option, std::ptr::from_mut(&mut params).cast());
+    }
+}
+
 pub fn run<G: Grabber>(
     mut grabber: G,
     config: EncoderConfig,
@@ -239,19 +310,7 @@ pub fn run<G: Grabber>(
     gate: &Gate,
     sink: &VideoSink,
 ) -> Result<(), String> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4));
-    let settings = H264Config::new()
-        .bitrate(BitRate::from_bps(config.bitrate_kbps * 1000))
-        .max_frame_rate(FrameRate::from_hz(config.fps as f32))
-        .usage_type(UsageType::ScreenContentRealTime)
-        .rate_control_mode(RateControlMode::Bitrate)
-        .intra_frame_period(IntraFramePeriod::auto())
-        .num_threads(threads as u16)
-        // The gate decides what to skip; the encoder must not.
-        .skip_frames(false)
-        .vui(VuiConfig::bt709());
-    let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), settings)
-        .map_err(|e| e.to_string())?;
+    let mut encoder = encoder(config)?;
     let mut picture = Picture::default();
     let mut yuv = Yuv::new(config.width as usize, config.height as usize);
     let interval = Duration::from_secs_f64(1.0 / f64::from(config.fps.max(1)));
@@ -364,6 +423,7 @@ mod tests {
         let next = || match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             VideoEvent::Frame(frame) => frame,
             VideoEvent::Stopped(error) => panic!("{error}"),
+            VideoEvent::Size(..) | VideoEvent::Behind => unreachable!(),
         };
         let first = next();
         assert!(first.keyframe);
@@ -372,6 +432,67 @@ mod tests {
         video.set_bitrate(500);
         video.request_keyframe();
         assert!((0..10).any(|_| next().keyframe));
+    }
+
+    #[test]
+    fn threads_share_a_picture_and_large_screens_are_shrunk() {
+        let config = |codec, width, height| EncoderConfig {
+            codec,
+            width,
+            height,
+            fps: 60,
+            bitrate_kbps: 2000,
+        };
+        for (codec, from, to) in [
+            (Codec::H264, (5120, 2880), (3840, 2160)),
+            (Codec::H264, (5120, 1440), (3840, 1080)),
+            (Codec::H264, (1440, 5120), (1080, 3840)),
+            (Codec::H264, (2560, 1440), (2560, 1440)),
+            (Codec::Hevc, (5120, 2880), (5120, 2880)),
+        ] {
+            let fits = config(codec, from.0, from.1).within_limits();
+            assert_eq!((fits.width, fits.height), to);
+        }
+        let mut encoder = encoder(config(Codec::H264, 640, 360)).unwrap();
+        encoder.force_intra_frame();
+        let mut yuv = Yuv::new(640, 360);
+        yuv.load(&solid(640, 360, [200, 80, 160]));
+        let data = encoder.encode(&yuv).unwrap().to_vec();
+        let slices = data.windows(4).filter(|w| w == &[0, 0, 1, 0x65]).count();
+        assert_eq!(slices, threads());
+    }
+
+    /// Run it optimised: debug builds are many times slower.
+    #[test]
+    #[ignore = "measures this computer"]
+    fn how_long_a_full_hd_frame_takes() {
+        const FRAMES: u32 = 60;
+        let (width, height) = (1920, 1080);
+        let mut encoder = encoder(EncoderConfig {
+            codec: Codec::H264,
+            width: width as u32,
+            height: height as u32,
+            fps: 60,
+            bitrate_kbps: 20_000,
+        })
+        .unwrap();
+        let mut picture = solid(width, height, [200, 80, 160]);
+        let mut yuv = Yuv::new(width, height);
+        let (mut converting, mut encoding) = (Duration::ZERO, Duration::ZERO);
+        for n in 0..FRAMES as usize {
+            for (i, p) in picture.pixels.chunks_exact_mut(4).enumerate() {
+                // Moving stripes with some noise in them.
+                p[n % 3] = ((i / 7 + n * 5) ^ ((i * i) >> 9)) as u8;
+            }
+            let start = Instant::now();
+            yuv.load(&picture);
+            converting += start.elapsed();
+            let start = Instant::now();
+            assert!(!encoder.encode(&yuv).unwrap().to_vec().is_empty());
+            encoding += start.elapsed();
+        }
+        println!("converting {:?}", converting / FRAMES);
+        println!("encoding {:?}", encoding / FRAMES);
     }
 
     #[test]

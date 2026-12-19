@@ -1,4 +1,6 @@
 mod agent;
+mod autostart;
+mod boss_key;
 mod commands;
 mod crypto;
 pub mod database;
@@ -13,6 +15,7 @@ mod ssh;
 mod ssh_config;
 mod state;
 mod totp;
+mod tray;
 mod vault;
 mod window;
 
@@ -23,7 +26,7 @@ use parking_lot::Mutex;
 use pty::PtyManager;
 use serial::SerialManager;
 use ssh::SshManager;
-use state::{redacted_sessions_for_frontend, shutdown_cleanup};
+use state::redacted_sessions_for_frontend;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::Manager;
@@ -61,11 +64,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // When a second instance is launched, focus the existing window
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            tray::show(app);
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -77,6 +76,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             window::app_ready,
             window::quit_app,
+            boss_key::boss_key_set,
+            tray::close_main_window,
             window::get_os_info,
             window::open_external_url,
             commands::pty::create_local_shell,
@@ -135,6 +136,18 @@ pub fn run() {
             commands::remote::remote_file_delete,
             commands::remote::remote_local_dir,
             commands::remote::remote_dir_download,
+            autostart::autostart_enabled,
+            autostart::autostart_set,
+            commands::remote::remote_host_controller,
+            commands::remote::remote_host_offer,
+            commands::remote::remote_reveal,
+            commands::remote::remote_save_begin,
+            commands::remote::remote_save_append,
+            commands::remote::remote_save_finish,
+            commands::remote::remote_host_log,
+            commands::remote::remote_host_log_clear,
+            commands::remote::remote_mini_opacity,
+            commands::remote::remote_local_file,
             commands::remote::remote_window_open,
             commands::remote::remote_windows,
             commands::remote::remote_windows_close,
@@ -226,7 +239,7 @@ pub fn run() {
                     // bypasses React entirely. Uses raw Tauri IPC as a guaranteed exit path.
                     "document.addEventListener('click',function(e){{",
                     "if(e.target&&e.target.closest&&e.target.closest('[data-gw-action=\"exit\"]')){{",
-                    "try{{window.__TAURI_INTERNALS__.invoke('quit_app')}}catch(_){{",
+                    "try{{window.__TAURI_INTERNALS__.invoke('close_main_window')}}catch(_){{",
                     "try{{window.__TAURI_INTERNALS__.invoke('plugin:process|exit',{{code:0}})}}catch(__){{}}",
                     "}}",
                     "}}",
@@ -268,11 +281,11 @@ pub fn run() {
 
             let main_window = builder.build()?;
 
-            let cleanup_state = app.state::<Arc<AppState>>().inner().clone();
+            let handle = app.handle().clone();
             main_window.on_window_event(move |event| {
-                if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                    shutdown_cleanup(&cleanup_state);
-                    std::process::exit(0);
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    tauri::async_runtime::spawn(tray::close_main_window(handle.clone()));
                 }
             });
 
@@ -332,6 +345,17 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running GWShell");
+        .build(tauri::generate_context!())
+        .expect("error while running GWShell")
+        .run(|_app, _event| {
+            // A click on the Dock icon.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = _event
+            {
+                tray::show(_app);
+            }
+        });
 }

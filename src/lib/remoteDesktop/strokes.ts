@@ -19,3 +19,12 @@ export function addPiece(strokes: Stroke[], from: number, piece: Stroke): Stroke
   const points = [...known.points.slice(0, from), ...piece.points];
   return strokes.map((s) => (s === known ? { ...s, points } : s));
 }
+
+export interface Pen {
+  /** 0xRRGGBB. */
+  color: number;
+  /** As a fraction of the display's width. */
+  width: number;
+}
+
+export const DEFAULT_PEN: Pen = { color: 0xef4444, width: 0.003 };

@@ -1,6 +1,7 @@
 //! The servers that help two computers find each other: iroh's public ones, or
 //! the user's own (`iroh-relay` and `iroh-dns-server`).
 
+use super::socks;
 use iroh::address_lookup::{PkarrPublisher, PkarrResolver, N0_DNS_PKARR_RELAY_PROD};
 use iroh::endpoint::{presets, Builder};
 use iroh::{Endpoint, RelayMode, RelayUrl};
@@ -15,7 +16,7 @@ pub struct Servers {
     pub relay: String,
     /// Where device codes are published and looked up (pkarr over HTTPS).
     pub lookup: String,
-    /// An HTTP proxy for the way to both servers. Direct connections between
+    /// An HTTP or SOCKS5 proxy for the way to both servers. Direct connections between
     /// the computers do not use it. Stored as it is, so without a password.
     pub proxy: String,
 }
@@ -24,10 +25,12 @@ fn check_proxy(address: &str) -> Result<(), String> {
     let url = Url::parse(address).map_err(|_| "bad_proxy_address")?;
     let bare = url.username().is_empty()
         && url.password().is_none()
-        && url.path() == "/"
         && url.query().is_none()
         && url.fragment().is_none();
-    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() && bare {
+    // Without a known scheme, the path of a bare address is empty.
+    let socks = url.scheme() == "socks5" && url.port().is_some() && url.path().is_empty();
+    let known = matches!(url.scheme(), "http" | "https") && url.path() == "/";
+    if (known || socks) && url.host_str().is_some() && bare {
         Ok(())
     } else {
         Err("bad_proxy_address".into())
@@ -69,10 +72,27 @@ impl Servers {
         }
     }
 
+    /// The HTTP proxy to use, if any. Needs a Tokio runtime.
+    pub fn http_proxy(&self) -> Result<Option<Url>, String> {
+        if self.proxy.is_empty() {
+            return Ok(None);
+        }
+        let url: Url = self.proxy.parse().map_err(|_| "bad_proxy_address")?;
+        if url.scheme() != "socks5" {
+            return Ok(Some(url));
+        }
+        let (Some(host), Some(port)) = (url.host_str(), url.port()) else {
+            return Err("bad_proxy_address".into());
+        };
+        let bridge = socks::bridge(&format!("{host}:{port}")).map_err(|e| e.to_string())?;
+        let url = format!("http://{bridge}").parse();
+        url.map(Some).map_err(|_| "bad_proxy_address".into())
+    }
+
     pub fn endpoint(&self) -> Result<Builder, String> {
         let mut builder = Endpoint::builder(presets::N0);
-        if !self.proxy.is_empty() {
-            builder = builder.proxy_url(self.proxy.parse().map_err(|_| "bad_proxy_address")?);
+        if let Some(proxy) = self.http_proxy()? {
+            builder = builder.proxy_url(proxy);
         }
         if !self.relay.is_empty() {
             let relay: RelayUrl = self.relay.parse().map_err(|_| "bad_server_address")?;
@@ -103,18 +123,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxies_are_plain_addresses() {
+    #[tokio::test]
+    async fn proxies_are_plain_addresses() {
         let with = |proxy: &str| Servers {
             proxy: proxy.into(),
             ..Default::default()
         };
-        for good in [" http://127.0.0.1:7890 ", "https://proxy.example.com/"] {
+        for good in [
+            " http://127.0.0.1:7890 ",
+            "https://proxy.example.com/",
+            "socks5://127.0.0.1:1080",
+        ] {
             assert!(with(good).cleaned().unwrap().endpoint().is_ok(), "{good}");
         }
         for bad in [
             "127.0.0.1:7890",
-            "socks5://127.0.0.1:1080",
+            "socks5://127.0.0.1",
+            "socks5://me:secret@127.0.0.1:1080",
+            "socks4://127.0.0.1:1080",
             // It would be stored and shown in plain text.
             "http://me:secret@proxy.example.com:8080",
             "http://proxy.example.com/path",
