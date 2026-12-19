@@ -6,6 +6,7 @@ use super::protocol::{
     MAX_VIDEO_LEN,
 };
 use super::visitors::is_temporary;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr};
 use std::future::Future;
@@ -14,7 +15,20 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+const NEXT_ATTEMPT: Duration = Duration::from_secs(4);
+const MORE_ATTEMPTS: u32 = 4;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What goes first when the line cannot take everything: what the user does,
+/// then what they see. Files have what is left, at 0.
+const HANDS: i32 = 3;
+pub const PICTURES: i32 = 2;
+pub const TUNNELS: i32 = 1;
+
+pub fn first(stream: &SendStream, priority: i32) {
+    // Fails only for a stream that is over anyway.
+    let _ = stream.set_priority(priority);
+}
 
 /// An authenticated connection plus its control stream.
 pub struct Link {
@@ -60,7 +74,43 @@ async fn bounded<T>(
         .unwrap_or_else(|_| Err(LinkError::Failed(format!("{what} timed out"))))
 }
 
-/// Controller side: dial the host and authenticate.
+/// An attempt made while the network is away asks again ever more rarely, and
+/// so notices late that it is back. So a new one joins it now and then; the
+/// first to succeed counts.
+pub async fn keep_trying<T, E, F>(attempt: impl Fn() -> F) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let mut running = FuturesUnordered::from_iter([attempt()]);
+    let mut left = MORE_ATTEMPTS;
+    loop {
+        tokio::select! {
+            Some(result) = running.next() => {
+                if result.is_ok() || running.is_empty() {
+                    return result;
+                }
+            }
+            () = tokio::time::sleep(NEXT_ATTEMPT), if left > 0 => {
+                left -= 1;
+                running.push(attempt());
+            }
+        }
+    }
+}
+
+/// Controller side: reach the host.
+pub async fn dial(endpoint: &Endpoint, host: EndpointAddr) -> Result<Connection, LinkError> {
+    bounded(DIAL_TIMEOUT, "connecting", async {
+        endpoint
+            .connect(host, ALPN)
+            .await
+            .map_err(|e| LinkError::Failed(e.to_string()))
+    })
+    .await
+}
+
+/// `dial` and `introduce` in one.
+#[cfg(test)]
 pub async fn connect(
     endpoint: &Endpoint,
     host: EndpointAddr,
@@ -68,13 +118,18 @@ pub async fn connect(
     device_name: &str,
     wish: Wish,
 ) -> Result<Link, LinkError> {
-    let connection = bounded(DIAL_TIMEOUT, "connecting", async {
-        endpoint
-            .connect(host, ALPN)
-            .await
-            .map_err(|e| LinkError::Failed(e.to_string()))
-    })
-    .await?;
+    let connection = dial(endpoint, host).await?;
+    introduce(endpoint, connection, password, device_name, wish).await
+}
+
+/// Controller side: prove to know the password, and have the host prove it.
+pub async fn introduce(
+    endpoint: &Endpoint,
+    connection: Connection,
+    password: &str,
+    device_name: &str,
+    wish: Wish,
+) -> Result<Link, LinkError> {
     let result = bounded(
         HANDSHAKE_TIMEOUT,
         "authentication",
@@ -98,6 +153,7 @@ async fn authenticate_to_host(
         .open_bi()
         .await
         .map_err(|e| LinkError::Failed(e.to_string()))?;
+    first(&tx, HANDS);
     let exchange = Exchange::controller(
         password,
         endpoint.id().as_bytes(),
@@ -173,6 +229,7 @@ async fn authenticate_controller(
         .accept_bi()
         .await
         .map_err(|e| LinkError::Failed(e.to_string()))?;
+    first(&tx, HANDS);
     let Handshake::Hello {
         device_name: peer_name,
         pake,
@@ -242,6 +299,9 @@ pub fn is_closed_for(connection: &Connection, reason: &[u8]) -> bool {
     )
 }
 
+/// Closed by a controller that gave up on it and will be back with another.
+pub const COMING_BACK: &[u8] = b"coming back";
+
 /// Whether the connection was lost, instead of being closed by either side.
 pub fn is_broken(connection: &Connection) -> bool {
     matches!(
@@ -291,6 +351,7 @@ pub async fn send_frame(
     payload: &[u8],
 ) -> Result<impl Future<Output = ()> + Send + 'static, String> {
     let mut stream = connection.open_uni().await.map_err(|e| e.to_string())?;
+    first(&stream, PICTURES);
     stream
         .write_all(&header.encode())
         .await
@@ -426,6 +487,34 @@ pub mod tests {
         let frame = frame.unwrap();
         assert_eq!(VideoHeader::decode(&frame).unwrap(), header);
         assert_eq!(&frame[VideoHeader::LEN..], &payload[..]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_attempt_does_not_hold_up_the_next() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let begun = AtomicU32::new(0);
+        let third_works = || async {
+            match begun.fetch_add(1, Ordering::Relaxed) {
+                0 => std::future::pending().await,
+                1 => Err("no"),
+                _ => Ok("connected"),
+            }
+        };
+        let start = tokio::time::Instant::now();
+        assert_eq!(keep_trying(third_works).await, Ok("connected"));
+        assert_eq!(start.elapsed(), NEXT_ATTEMPT * 2);
+        // A clear answer needs no second opinion.
+        let refused = || async { Err::<(), _>("refused") };
+        assert_eq!(keep_trying(refused).await, Err("refused"));
+        assert_eq!(start.elapsed(), NEXT_ATTEMPT * 2);
+    }
+
+    #[tokio::test]
+    async fn control_messages_go_first() {
+        let pair = pair("pw", "pw", Default::default()).await;
+        let (controller, host) = (pair.controller.unwrap(), pair.host.unwrap());
+        assert_eq!(controller.control_tx.priority(), Ok(HANDS));
+        assert_eq!(host.control_tx.priority(), Ok(HANDS));
     }
 
     #[tokio::test]

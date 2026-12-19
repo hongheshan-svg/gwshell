@@ -195,9 +195,9 @@ assert.equal(bitrateFor({ bitrateKbps: null, maxEdge: 1920 }), 15_000);
 assert.equal(bitrateFor({ bitrateKbps: 3000, maxEdge: 1920 }), 3000);
 
 assert.equal(retryDelay(0, null, false), 1000);
-assert.equal(retryDelay(9, 'timed out', false), 10_000);
-assert.equal(retryDelay(10, null, false), null, 'gives up in the end');
-assert.equal(retryDelay(10, null, true), 10_000, 'a restart takes longer');
+assert.equal(retryDelay(14, 'timed out', false), 4000);
+assert.equal(retryDelay(15, null, false), null, 'gives up in the end');
+assert.equal(retryDelay(15, null, true), 4000, 'a restart takes longer');
 assert.equal(retryDelay(0, 'wrong_password', true), null);
 
 const rule = { id: 'a', localPort: 8080, host: 'db', port: 5432, enabled: true };

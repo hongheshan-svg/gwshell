@@ -137,9 +137,11 @@ export const RemoteDesktopView: React.FC<{
     setPanel('files');
   });
 
+  // Back from a broken connection, keys still belong to an open terminal.
+  const inTerminal = panel === 'terminal';
   useEffect(() => {
-    if (isActive && state.status === 'connected') stageRef.current?.focus();
-  }, [isActive, state.status]);
+    if (isActive && state.status === 'connected' && !inTerminal) stageRef.current?.focus();
+  }, [isActive, state.status, inTerminal]);
 
   useEffect(() => {
     const onChange = () => setFullscreen(document.fullscreenElement === rootRef.current);
@@ -493,7 +495,12 @@ export const RemoteDesktopView: React.FC<{
           {fullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
         </button>
       </div>
-      {state.notice && state.status === 'connected' && (
+      {state.stalled && state.status === 'connected' && (
+        <div className="remote-notice" role="status">
+          {t('remote_stalled')}
+        </div>
+      )}
+      {state.notice && !state.stalled && state.status === 'connected' && (
         <div className="remote-notice" role="status">
           {errorText(state.notice)}
           <button type="button" onClick={() => session.dismissNotice()}>
@@ -544,10 +551,10 @@ export const RemoteDesktopView: React.FC<{
           }}
         />
       )}
-      {terminals && state.shell && state.status === 'connected' && (
+      {terminals && state.shell && (state.status === 'connected' || state.retry > 0) && (
         <RemoteTerminalPanel
           tabId={tab.id}
-          visible={panel === 'terminal'}
+          visible={panel === 'terminal' && state.status === 'connected'}
           onClose={() => setPanel(null)}
           onEmpty={() => {
             setTerminals(false);

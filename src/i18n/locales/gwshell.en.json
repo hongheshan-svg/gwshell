@@ -1120,6 +1120,7 @@
   "remote_swap_modifiers": "Swap Command and Ctrl",
   "remote_swap_modifiers_desc": "Makes shortcuts such as copy and paste work the way you are used to",
   "remote_mini_opacity": "Mini window opacity",
+  "remote_stalled": "No answer at the moment, waiting for the network to come back…",
   "remote_weak_network": "The network is slow or losing packets. A lower quality or frame rate may help",
   "remote_watch": "Just watch",
   "remote_watching": "Watching",

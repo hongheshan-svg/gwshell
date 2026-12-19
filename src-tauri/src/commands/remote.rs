@@ -8,7 +8,7 @@ use crate::remote::notes::Stroke;
 use crate::remote::protocol::{Control, PowerAction};
 use crate::remote::saving::{self, Saving};
 use crate::remote::servers::Servers;
-use crate::remote::tunnel::TerminalInput;
+use crate::remote::terminal::TerminalInput;
 use crate::state::{find_session, AppState};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -174,9 +174,10 @@ pub async fn remote_send(
 #[tauri::command]
 pub async fn remote_disconnect(
     tab_id: String,
+    coming_back: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    state.remote.disconnect(&tab_id);
+    state.remote.disconnect(&tab_id, coming_back);
     Ok(())
 }
 

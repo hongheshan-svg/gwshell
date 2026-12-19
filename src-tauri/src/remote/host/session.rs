@@ -1096,10 +1096,28 @@ mod tests {
     }
 
     /// Run by hand, with `tc qdisc replace dev lo root netem …` for a poor line.
+    /// `DESKTOP` shows something new now and then only, `FILES` copies a file
+    /// at the same time.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "measures for some seconds"]
     async fn pictures_over_this_line() {
         let (mut controller, host, _endpoints) = connected_pair().await;
+        let copied = Arc::new(AtomicU64::new(0));
+        if std::env::var_os("FILES").is_some() {
+            let (from, to) = (host.connection.clone(), controller.connection.clone());
+            let copied = copied.clone();
+            tokio::spawn(async move {
+                let (mut file, _keep) = from.open_bi().await.unwrap();
+                while file.write_all(&[1; 1 << 16]).await.is_ok() {}
+            });
+            tokio::spawn(async move {
+                let (_keep, mut file) = to.accept_bi().await.unwrap();
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(Some(got)) = file.read(&mut buffer).await {
+                    copied.fetch_add(got as u64, Ordering::Relaxed);
+                }
+            });
+        }
         tokio::spawn(run(
             host,
             Arc::new(Movie),
@@ -1152,12 +1170,13 @@ mod tests {
             let sent = VideoHeader::decode(&frame).unwrap().capture_us;
             seen.push(((clock_us() - sent) / 1000, frame.len()));
         }
+        let copied = copied.load(Ordering::Relaxed) * 8 / 10_000;
         let bytes: usize = seen.iter().map(|(_, len)| len).sum();
         let mut late: Vec<u64> = seen.iter().map(|(late, _)| *late).collect();
         late.sort_unstable();
         let at = |percent: usize| late.get(late.len() * percent / 100).copied();
         println!(
-            "{} a second, {} kbit/s, delay in ms: median {:?}, 95% {:?}, worst {:?}; {}",
+            "{} a second, {} kbit/s, delay in ms: median {:?}, 95% {:?}, worst {:?}; {}; files {copied} kbit/s",
             seen.len() / 10,
             bytes * 8 / 10_000,
             at(50),

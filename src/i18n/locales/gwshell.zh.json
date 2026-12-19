@@ -1120,6 +1120,7 @@
   "remote_swap_modifiers": "互换 Command 与 Ctrl",
   "remote_swap_modifiers_desc": "让这台电脑上的复制粘贴等快捷键在对方电脑上同样有效",
   "remote_mini_opacity": "小窗不透明度",
+  "remote_stalled": "对方暂时没有响应，正在等待网络恢复…",
   "remote_weak_network": "网络延迟高或丢包较多，可以试试降低画质或帧率",
   "remote_watch": "只观看",
   "remote_watching": "观看中",

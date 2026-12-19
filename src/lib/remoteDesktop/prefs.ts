@@ -167,8 +167,8 @@ export function retryDelay(
   restarting: boolean,
 ): number | null {
   if (error !== null && FINAL_ERRORS.has(error)) return null;
-  if (attempt >= (restarting ? 40 : 10)) return null;
-  return Math.min(1000 * 2 ** attempt, 10_000);
+  if (attempt >= (restarting ? 60 : 15)) return null;
+  return Math.min(1000 * 2 ** attempt, 4000);
 }
 
 /** The next smaller size for a picture, or null if it is small enough. */
