@@ -842,6 +842,11 @@ pub async fn run(
             _ = connection.closed() => break Ok(()),
         }
     };
+    // A message on its way when the connection ends is no failure of its own.
+    let result = result.or_else(|error| match connection.close_reason() {
+        Some(_) => Ok(()),
+        None => Err(error),
+    });
     let ended_here = matches!(
         connection.close_reason(),
         Some(ConnectionError::LocallyClosed)

@@ -5,6 +5,8 @@ import { codecString, parseFrame, type RemoteFrame } from './video';
 /** Frames the decoder may hold before we jump ahead to a fresh keyframe. */
 const MAX_DECODE_QUEUE = 8;
 const KEYFRAME_RETRY_MS = 1000;
+/** Less than a refresh of any screen: one picture in that time is enough. */
+const MIN_PAINT_GAP_MS = 4;
 
 export class RemotePicture {
   readonly canvas = document.createElement('canvas');
@@ -19,6 +21,7 @@ export class RemotePicture {
   private latest: VideoFrame | null = null;
   private paintScheduled = false;
   private painted = 0;
+  private paintedAt = 0;
   /** The decoder fell behind since the last `tick`. */
   behind = false;
   /** Told after every painted picture, while something records. */
@@ -134,23 +137,33 @@ export class RemotePicture {
     this.latest?.close();
     this.latest = picture;
     if (this.paintScheduled) return;
+    // Waiting for the next animation frame would cost up to a refresh.
+    if (!document.hidden && performance.now() - this.paintedAt >= MIN_PAINT_GAP_MS) {
+      this.paint();
+      return;
+    }
     this.paintScheduled = true;
     requestAnimationFrame(() => {
       this.paintScheduled = false;
-      const frame = this.latest;
-      this.latest = null;
-      if (!frame) return;
-      const { displayWidth: width, displayHeight: height } = frame;
-      if (this.canvas.width !== width || this.canvas.height !== height) {
-        this.canvas.width = width;
-        this.canvas.height = height;
-      }
-      this.context?.drawImage(frame, 0, 0);
-      frame.close();
-      this.painted += 1;
-      this.onPainted();
-      this.onFrame?.();
+      this.paint();
     });
+  }
+
+  private paint() {
+    const frame = this.latest;
+    this.latest = null;
+    if (!frame) return;
+    const { displayWidth: width, displayHeight: height } = frame;
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
+    this.context?.drawImage(frame, 0, 0);
+    frame.close();
+    this.paintedAt = performance.now();
+    this.painted += 1;
+    this.onPainted();
+    this.onFrame?.();
   }
 }
 

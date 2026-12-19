@@ -445,6 +445,67 @@ mod live_host {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    /// The display must be able to take another size; it gets its own back.
+    #[test]
+    #[ignore = "changes the resolution"]
+    fn changes_the_resolution_and_back() {
+        let platform = platform().unwrap();
+        let id = platform.displays().unwrap()[0].id;
+        let own = platform.size(id).unwrap();
+        let sizes = platform.sizes(id);
+        println!("own: {own:?}, sizes: {sizes:?}");
+        let Some(other) = sizes.into_iter().find(|s| *s != own) else {
+            println!("no other size to change to");
+            return;
+        };
+        let reaches = |wanted: Size| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while platform.size(id) != Some(wanted) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(platform.size(id), Some(wanted));
+        };
+        let seat = shared::Screens::default().open(platform.clone(), true);
+        let config = EncoderConfig {
+            codec: Codec::H264,
+            width: own[0] & !1,
+            height: own[1] & !1,
+            fps: 60,
+            bitrate_kbps: 5_000,
+        };
+        let (tx, rx) = mpsc::channel();
+        let sink: VideoSink = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let mut video = seat
+            .start_video(id, config, Arc::new(|| true), sink)
+            .unwrap();
+        let mut keyframe = || {
+            while rx.try_recv().is_ok() {}
+            video.request_keyframe();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "no picture arrived");
+                match rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(VideoEvent::Frame(frame)) if frame.keyframe => return,
+                    Ok(VideoEvent::Stopped(error)) => panic!("capture stopped: {error}"),
+                    _ => {}
+                }
+            }
+        };
+        keyframe();
+        seat.resize(id, Some(other)).unwrap();
+        reaches(other);
+        assert_eq!(seat.original_size(id), Some(own));
+        // The capture that is running has to get over it.
+        std::thread::sleep(Duration::from_secs(1));
+        keyframe();
+        println!("changed to {other:?}");
+        drop(video);
+        drop(seat);
+        reaches(own);
+    }
+
     #[test]
     #[ignore = "needs a desktop, and moves the pointer"]
     fn captures_the_screen_and_moves_the_pointer() {
