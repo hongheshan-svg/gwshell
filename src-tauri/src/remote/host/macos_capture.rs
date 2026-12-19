@@ -160,7 +160,7 @@ fn shareable_displays() -> Result<Vec<Retained<SCDisplay>>, String> {
 }
 
 /// Native pixel size; `SCDisplay` only reports points.
-fn pixel_size(id: u32) -> (u32, u32) {
+pub fn pixel_size(id: u32) -> (u32, u32) {
     let mode = CGDisplayCopyDisplayMode(id);
     (
         CGDisplayMode::pixel_width(mode.as_deref()) as u32,

@@ -64,7 +64,7 @@ pub use unsupported::{elevated_install, elevated_remove, run_from_args, state};
 #[cfg(windows)]
 mod service {
     use super::{ServiceState, Setup};
-    use crate::remote::host::UNATTENDED;
+    use crate::remote::host::{windows_sas, UNATTENDED};
     use crate::remote::manager::RemoteManager;
     use std::ffi::{OsStr, OsString};
     use std::io::Write;
@@ -417,7 +417,12 @@ mod service {
             [ARG_REMOVE] => remove(),
             [ARG_UNINSTALL] => elevated_remove(),
             [ARG_SERVICE] => service_dispatcher::start(NAME, ffi_service_main).map_err(text),
-            [ARG_HOST, service] => end_with(service)
+            [ARG_HOST, service, event] => end_with(service)
+                .map(|()| {
+                    if let Err(error) = windows_sas::connect(event) {
+                        log(&format!("no Ctrl+Alt+Del: {error}"));
+                    }
+                })
                 .and_then(|()| serve())
                 .inspect_err(|error| log(&format!("host failed: {error}"))),
             _ => return false,
@@ -472,9 +477,10 @@ mod service {
     }
 
     impl HostProcess {
-        fn start(session: u32) -> Result<Self, String> {
+        /// `event` asks the service for Ctrl+Alt+Del.
+        fn start(session: u32, event: &str) -> Result<Self, String> {
             let command = format!(
-                "\"{}\" {ARG_HOST} {}",
+                "\"{}\" {ARG_HOST} {} {event}",
                 program()?.display(),
                 std::process::id()
             );
@@ -587,6 +593,10 @@ mod service {
     /// Keep one host running in the session that owns the screen.
     fn supervise(stopped: &mpsc::Receiver<()>) {
         let _ = log_file().map(std::fs::remove_file);
+        let event = windows_sas::listen(log).unwrap_or_else(|error| {
+            log(&format!("no Ctrl+Alt+Del: {error}"));
+            "none".into()
+        });
         let mut failure = String::new();
         let mut host: Option<HostProcess> = None;
         let mut next_start = Instant::now();
@@ -595,7 +605,7 @@ mod service {
             let session = unsafe { WTSGetActiveConsoleSessionId() };
             host = host.filter(|h| h.session == session && h.running());
             if host.is_none() && session != NO_SESSION && Instant::now() >= next_start {
-                match HostProcess::start(session) {
+                match HostProcess::start(session, &event) {
                     Ok(started) => {
                         log(&format!("host started in session {session}"));
                         host = Some(started);
@@ -833,6 +843,33 @@ mod service {
                 println!("attempts needed: {opened:?}");
                 assert_eq!(opened, Some(1), "unlocking has to work at once");
                 println!("unlocked");
+                // Opens a screen of its own over the desktop.
+                for (code, down) in [
+                    ("ControlLeft", true),
+                    ("AltLeft", true),
+                    ("Delete", true),
+                    ("Delete", false),
+                    ("AltLeft", false),
+                    ("ControlLeft", false),
+                ] {
+                    let code = code.to_string();
+                    write_message(&mut session.control_tx, &Control::Key { code, down })
+                        .await
+                        .unwrap();
+                }
+                let sent = || {
+                    let log = std::fs::read_to_string(log_file().unwrap()).unwrap();
+                    log.matches("sent Ctrl+Alt+Del").count()
+                };
+                let wanted = 1 + usize::from(windows_sas::required());
+                for _ in 0..50 {
+                    if sent() >= wanted {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                println!("Ctrl+Alt+Del sent {} times", sent());
+                assert_eq!(sent(), wanted);
             }
             session.connection.close(0u32.into(), b"done");
             remove().unwrap();

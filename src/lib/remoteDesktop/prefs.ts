@@ -1,5 +1,7 @@
 // What the user picked for one remote computer, kept between sessions.
 
+import type { ScreenSize } from './input';
+
 export interface VideoPrefs {
   display: number | null;
   fps: number;
@@ -28,6 +30,8 @@ export interface VideoPrefs {
   miniOpacity: number;
   /** Of the host's sound here, up to 1. */
   volume: number;
+  /** Resolution for the host's display: '' as it is, 'fit', or e.g. '1920x1080'. */
+  hostSize: string;
 }
 
 export const DEFAULT_PREFS: VideoPrefs = {
@@ -46,6 +50,7 @@ export const DEFAULT_PREFS: VideoPrefs = {
   confinePointer: false,
   miniOpacity: 1,
   volume: 1,
+  hostSize: '',
 };
 
 export const MIN_OPACITY = 0.2;
@@ -106,7 +111,36 @@ export function parsePrefs(json: string | null): VideoPrefs {
         : DEFAULT_PREFS.miniOpacity,
     volume:
       typeof volume === 'number' && volume >= 0 && volume <= 1 ? volume : DEFAULT_PREFS.volume,
+    hostSize:
+      typeof saved.hostSize === 'string' && /^(fit|\d+x\d+)$/.test(saved.hostSize)
+        ? saved.hostSize
+        : DEFAULT_PREFS.hostSize,
   };
+}
+
+export const sizeName = ([width, height]: ScreenSize) => `${width}x${height}`;
+
+/** The resolution that `hostSize` means for a display, seen on `screen`. */
+export function chooseSize(
+  hostSize: string,
+  { original, sizes }: { original: ScreenSize; sizes: ScreenSize[] },
+  screen: ScreenSize,
+): ScreenSize {
+  if (hostSize !== 'fit') return sizes.find((s) => sizeName(s) === hostSize) ?? original;
+  // How much of the screen the picture would fill, then how close it comes to
+  // one pixel for each pixel.
+  const rate = ([width, height]: ScreenSize) => {
+    const scale = Math.min(screen[0] / width, screen[1] / height);
+    const filled = (width * height * scale * scale) / (screen[0] * screen[1]);
+    return { filled, off: Math.abs(Math.log(scale)) };
+  };
+  let best = original;
+  for (const size of sizes) {
+    const [a, b] = [rate(size), rate(best)];
+    const alike = Math.abs(a.filled - b.filled) < 0.02;
+    if (alike ? a.off < b.off - 1e-6 : a.filled > b.filled) best = size;
+  }
+  return best;
 }
 
 /** Trying again cannot help with these. */

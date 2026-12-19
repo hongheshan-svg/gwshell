@@ -12,6 +12,7 @@ pub mod macos;
 pub mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_encoder;
+pub mod resolution;
 pub mod session;
 pub mod shared;
 #[cfg(any(test, not(target_os = "macos")))]
@@ -22,9 +23,12 @@ pub mod windows;
 mod windows_desktop;
 #[cfg(windows)]
 pub mod windows_encoder;
+#[cfg(windows)]
+pub mod windows_sas;
 
 use super::protocol::{Codec, Control, Cursor, Display, PowerAction, StrokePart};
 use input::DisplayArea;
+use resolution::Resizer;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,6 +84,9 @@ pub enum VideoEvent {
 pub type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type VideoSink = Arc<dyn Fn(VideoEvent) + Send + Sync>;
 
+/// Width and height in pixels.
+pub type Size = [u32; 2];
+
 /// A running capture-and-encode pipeline. Dropping it stops the capture.
 pub trait VideoStream: Send {
     fn request_keyframe(&mut self);
@@ -121,6 +128,27 @@ pub trait Platform: Send + Sync {
     /// Where a display is, in the coordinates of the mouse.
     fn area(&self, _display: u32) -> Result<DisplayArea, String> {
         Err("that display is no longer connected".into())
+    }
+    /// The resolution a display is in now.
+    fn size(&self, display: u32) -> Option<Size> {
+        let area = self.area(display).ok()?;
+        Some([area.width as u32, area.height as u32])
+    }
+    /// The resolutions it can take, the largest first.
+    fn sizes(&self, _display: u32) -> Vec<Size> {
+        vec![]
+    }
+    fn resizer(&self, _display: u32) -> Result<Box<dyn Resizer>, String> {
+        Err("resolution_failed".into())
+    }
+    /// Change the resolution until the last session that did so has ended;
+    /// None changes it back. Only for a platform from `Screens::open`.
+    fn resize(&self, _display: u32, _size: Option<Size>) -> Result<(), String> {
+        Err("resolution_failed".into())
+    }
+    /// The resolution `resize` goes back to, if it was changed.
+    fn original_size(&self, _display: u32) -> Option<Size> {
+        None
     }
     /// The pointer's current look, or None when it cannot be told.
     fn cursor(&self) -> Option<Cursor> {

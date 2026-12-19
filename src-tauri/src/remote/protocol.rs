@@ -225,6 +225,12 @@ pub enum Control {
         #[serde(default)]
         minutes: u32,
     },
+    /// Give a display another resolution until the session ends; None gives it
+    /// its own one back.
+    SetMode {
+        display: u32,
+        size: Option<[u32; 2]>,
+    },
     MouseButton {
         button: MouseButton,
         down: bool,
@@ -282,6 +288,15 @@ pub enum Control {
     PowerPlan {
         action: Option<PowerAction>,
         left_s: u64,
+    },
+
+    /// A display's resolution, those it can take and the one it goes back to;
+    /// at the start, and when it changed or moved, whoever did that.
+    Modes {
+        display: u32,
+        size: [u32; 2],
+        original: [u32; 2],
+        sizes: Vec<[u32; 2]>,
     },
 
     // Either way

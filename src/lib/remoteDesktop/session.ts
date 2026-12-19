@@ -5,6 +5,8 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { AUDIO_KIND, AudioPlayer } from './audio';
 import {
+  chooseSize,
+  sizeName,
   bitrateFor,
   DEFAULT_PREFS,
   parsePrefs,
@@ -26,6 +28,7 @@ import {
   type PowerAction,
   type RemoteCursor,
   type RemoteMessage,
+  type ScreenSize,
 } from './input';
 
 export interface RemoteDisplay {
@@ -68,6 +71,8 @@ export interface RemoteState {
   /** Also reaches the sign-in screen, so locking is harmless. */
   unattended: boolean;
   displays: RemoteDisplay[];
+  /** What the displays can be set to, by id; older hosts do not say. */
+  modes: Record<number, { original: ScreenSize; sizes: ScreenSize[] } | undefined>;
   prefs: VideoPrefs;
   stats: RemoteStats;
   hasPicture: boolean;
@@ -129,6 +134,13 @@ type HostEvent =
   | { t: 'offer'; entries: Offered[] }
   | { t: 'loss'; permille: number }
   | { t: 'power_plan'; action: PowerAction | null; left_s: number }
+  | {
+      t: 'modes';
+      display: number;
+      size: ScreenSize;
+      original: ScreenSize;
+      sizes: ScreenSize[];
+    }
   | { t: 'other' };
 
 /** Pings, one a second, before the connection counts as broken. */
@@ -161,6 +173,7 @@ export class RemoteSession {
     remoteWindows: false,
     unattended: false,
     displays: [],
+    modes: {},
     prefs: DEFAULT_PREFS,
     stats: NO_STATS,
     hasPicture: false,
@@ -427,6 +440,7 @@ export class RemoteSession {
     const picture = (p: VideoPrefs) =>
       [p.display, p.fps, p.maxEdge, p.h264Only, bitrateFor(p)].join();
     if (picture(prefs) !== picture(before) || slowEdge !== this.state.slowEdge) this.startVideo();
+    if (prefs.hostSize !== before.hostSize || prefs.display !== before.display) this.applySize();
     // Which way to go is settled when connecting.
     if (prefs.relayOnly !== before.relayOnly && this.state.status === 'connected') {
       void this.connect(this.password, this.wantsToWatch ? 'watch' : 'control');
@@ -680,6 +694,36 @@ export class RemoteSession {
     else this.startVideo();
   }
 
+  /** Ask for the resolution picked for the display shown. */
+  private applySize() {
+    const display = this.shownDisplay();
+    const modes = display && this.state.modes[display.id];
+    if (!modes || this.state.watching || this.wantsToWatch) return;
+    const { width, height } = window.screen;
+    const scale = window.devicePixelRatio;
+    const here: ScreenSize = [Math.round(width * scale), Math.round(height * scale)];
+    const size = chooseSize(this.state.prefs.hostSize, modes, here);
+    if (sizeName(size) === sizeName([display.width, display.height])) return;
+    const back = sizeName(size) === sizeName(modes.original);
+    this.send({ t: 'set_mode', display: display.id, size: back ? null : size });
+  }
+
+  private handleModes(id: number, size: ScreenSize, modes: RemoteState['modes'][number]) {
+    const known = this.state.modes[id] !== undefined;
+    const before = this.state.displays.find((d) => d.id === id);
+    if (!before) return;
+    const [width, height] = size;
+    const moved = known || before.width !== width || before.height !== height;
+    this.update({
+      modes: { ...this.state.modes, [id]: modes },
+      displays: this.state.displays.map((d) => (d.id === id ? { ...d, width, height } : d)),
+    });
+    if (this.shownDisplay()?.id !== id) return;
+    // The picture still has the old size, and the pointer the old place.
+    if (moved) this.startVideo();
+    if (!known) this.applySize();
+  }
+
   private startVideo() {
     const { prefs, status } = this.state;
     const display = this.shownDisplay();
@@ -727,6 +771,7 @@ export class RemoteSession {
     } else if (event.t === 'displays') {
       this.update({
         displays: event.displays,
+        modes: {},
         remoteMac: event.os === 'macos',
         remoteWindows: event.os === 'windows',
         unattended: event.unattended === true,
@@ -744,6 +789,9 @@ export class RemoteSession {
       this.cursor = event.cursor;
       if (this.pointer) this.pointer = { ...this.pointer, cursor: event.cursor };
       this.picture.canvas.style.cursor = cursorCss(event.cursor);
+    } else if (event.t === 'modes') {
+      const { display, size, original, sizes } = event;
+      this.handleModes(display, size, { original, sizes });
     } else if (event.t === 'privacy') {
       this.update({ privacy: event.on });
     } else if (event.t === 'locked') {

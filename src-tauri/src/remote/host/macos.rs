@@ -1,10 +1,11 @@
 //! macOS implementation of the host platform.
 
 use super::input::Injector;
-use super::macos_capture::{area, displays, Capture, CaptureEvent};
+use super::macos_capture::{area, displays, pixel_size, Capture, CaptureEvent};
 use super::macos_encoder::Encoder;
+use super::resolution::{self, Resizer};
 use super::{
-    AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, VideoEvent, VideoSink,
+    AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, Size, VideoEvent, VideoSink,
     VideoStream,
 };
 use crate::remote::protocol::{Control, Cursor, Display};
@@ -206,6 +207,19 @@ impl Platform for MacPlatform {
         }
         // Dropping the injector lifts the keys.
         Ok(())
+    }
+
+    fn size(&self, display: u32) -> Option<Size> {
+        let (width, height) = pixel_size(display);
+        (width > 0).then_some([width, height])
+    }
+
+    fn sizes(&self, display: u32) -> Vec<Size> {
+        resolution::sizes(display)
+    }
+
+    fn resizer(&self, display: u32) -> Result<Box<dyn Resizer>, String> {
+        resolution::open(display)
     }
 
     fn displays(&self) -> Result<Vec<Display>, String> {

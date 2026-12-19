@@ -64,6 +64,8 @@ const ERROR_KEYS: Record<string, TranslationKeys> = {
   no_gamepad_support: 'remote_err_gamepad_support',
   password_not_saved: 'remote_err_password_not_saved',
   needs_unattended: 'remote_locked_stuck',
+  sas_unattended: 'remote_err_sas_unattended',
+  sas_forbidden: 'remote_err_sas_forbidden',
   no_silence: 'remote_err_silence',
   shell_disabled: 'remote_err_shell',
   no_privacy_screen: 'remote_err_privacy',
@@ -235,6 +237,7 @@ export const RemoteDesktopView: React.FC<{
     if (ERROR_KEYS[code]) return t(ERROR_KEYS[code]);
     if (code.startsWith('lookup_failed')) return `${t('remote_err_lookup')} (${code.slice(15)})`;
     if (code.startsWith('power_failed')) return t('remote_err_power', { reason: code.slice(14) });
+    if (code.startsWith('resolution_failed')) return t('remote_error_resolution');
     return code;
   };
   const { stats, prefs } = state;

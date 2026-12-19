@@ -1,12 +1,14 @@
 //! Windows host: DXGI desktop duplication plus software encoding.
 
 use super::input::{DisplayArea, Injector};
+use super::resolution::{self, Resizer};
 use super::software::{self, Controls, Grabber, Picture};
 use super::windows_desktop::follow;
 use super::windows_encoder::{self, Encoder, Source};
+use super::windows_sas;
 use super::{
-    AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, VideoEvent, VideoSink,
-    VideoStream,
+    AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, Size, VideoEvent, VideoSink,
+    VideoStream, UNATTENDED,
 };
 use crate::remote::protocol::{Control, Cursor, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -553,10 +555,18 @@ impl Platform for WindowsPlatform {
 
     fn unlock(&self, password: &str) -> Result<(), String> {
         // Windows keeps programs of the user away from its sign-in screen.
-        if !super::UNATTENDED.load(Ordering::Acquire) {
+        if !UNATTENDED.load(Ordering::Acquire) {
             return Err("needs_unattended".into());
         }
-        super::type_password(self, password, Duration::from_millis(1500))
+        if self.locked() != Some(true) {
+            return Err("not_locked".into());
+        }
+        let settle = Duration::from_millis(1500);
+        if windows_sas::required() {
+            windows_sas::press()?;
+            std::thread::sleep(settle);
+        }
+        super::type_password(self, password, settle)
     }
 
     fn lock(&self) -> Result<(), String> {
@@ -567,6 +577,14 @@ impl Platform for WindowsPlatform {
     fn supports_hevc(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(windows_encoder::supports_hevc)
+    }
+
+    fn sizes(&self, display: u32) -> Vec<Size> {
+        resolution::sizes(display)
+    }
+
+    fn resizer(&self, display: u32) -> Result<Box<dyn Resizer>, String> {
+        resolution::open(display)
     }
 
     fn displays(&self) -> Result<Vec<Display>, String> {
@@ -634,6 +652,12 @@ impl Platform for WindowsPlatform {
 impl InputSink for Injector {
     fn apply(&mut self, message: &Control) -> Result<(), String> {
         follow();
+        if let Control::Key { code, down: true } = message {
+            // Windows would ignore the keys.
+            if code == "Delete" && self.holds_ctrl_alt() {
+                return windows_sas::press();
+            }
+        }
         Injector::apply(self, message)
     }
 }

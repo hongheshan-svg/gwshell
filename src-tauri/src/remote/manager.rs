@@ -1676,6 +1676,8 @@ impl RemoteManager {
         for (_, controller) in self.controllers.lock().drain() {
             controller.connection.close(0u32.into(), b"app closed");
         }
+        // The sessions will not get around to it any more.
+        self.screens.restore();
     }
 }
 

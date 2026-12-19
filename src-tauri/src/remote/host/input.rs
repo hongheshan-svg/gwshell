@@ -144,6 +144,16 @@ impl Injector {
         result.map_err(|e| e.to_string())
     }
 
+    /// For Ctrl+Alt+Del, which is nothing that can be typed on Windows.
+    #[cfg(windows)]
+    pub fn holds_ctrl_alt(&self) -> bool {
+        let held = |codes: [&str; 2]| {
+            let mut keys = codes.iter().filter_map(|c| native_code(c));
+            keys.any(|key| self.held.keys.contains(&key))
+        };
+        held(["ControlLeft", "ControlRight"]) && held(["AltLeft", "AltRight"])
+    }
+
     fn release_all(&mut self) {
         for key in std::mem::take(&mut self.held.keys) {
             let _ = self.enigo.raw(key, Direction::Release);

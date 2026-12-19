@@ -3,7 +3,7 @@
 use super::audio::Packetizer;
 use super::gamepad::{self, Pads};
 use super::{
-    AudioStream, EncodedFrame, EncoderConfig, InputSink, Note, Notes, Platform, VideoEvent,
+    AudioStream, EncodedFrame, EncoderConfig, InputSink, Note, Notes, Platform, Size, VideoEvent,
     VideoStream,
 };
 use crate::remote::awake::Awake;
@@ -87,6 +87,7 @@ enum Job {
     LockAtEnd(bool),
     Silence(bool),
     Power(PowerAction),
+    Resize(u32, Option<Size>),
     Bitrate(u8, u32),
     Input(Control),
 }
@@ -116,6 +117,32 @@ fn watch_lock(platform: &dyn Platform, replies: &mpsc::UnboundedSender<Control>)
             let _ = replies.send(Control::Locked { on });
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Report each display's resolution, and again whenever it changes.
+fn watch_modes(
+    platform: &dyn Platform,
+    displays: &[u32],
+    replies: &mpsc::UnboundedSender<Control>,
+) {
+    let mut last = HashMap::new();
+    while !replies.is_closed() {
+        for &display in displays {
+            // Neither can be told while it is changing.
+            let (Ok(area), Some(size)) = (platform.area(display), platform.size(display)) else {
+                continue;
+            };
+            if last.insert(display, (area, size)) != Some((area, size)) {
+                let _ = replies.send(Control::Modes {
+                    display,
+                    size,
+                    original: platform.original_size(display).unwrap_or(size),
+                    sizes: platform.sizes(display),
+                });
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
     }
 }
 
@@ -264,6 +291,11 @@ fn worker(
                     }
                 });
             }
+            Job::Resize(display, size) => {
+                if let Err(error) = platform.resize(display, size) {
+                    let _ = replies.send(Control::Error { message: error });
+                }
+            }
             Job::Unlock(password) => {
                 if let Err(error) = platform.unlock(&password.0) {
                     let _ = replies.send(Control::Error { message: error });
@@ -329,7 +361,11 @@ fn worker(
                     aimed = inputs.keys().copied().min().unwrap_or(0);
                 }
                 if let Some(input) = inputs.get_mut(&aimed) {
-                    let _ = input.apply(&message);
+                    // Only Ctrl+Alt+Del is worth a word when it fails.
+                    let failed = input.apply(&message).err();
+                    if let Some(message) = failed.filter(|e| e.starts_with("sas_")) {
+                        let _ = replies.send(Control::Error { message });
+                    }
                 }
             }
         }
@@ -485,7 +521,7 @@ pub async fn run(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let (displays, hevc_available, wake) = match displays {
+    let (mut displays, hevc_available, wake) = match displays {
         Ok(found) => found,
         Err(message) => {
             let notice = Control::Error {
@@ -526,6 +562,12 @@ pub async fn run(
     std::thread::Builder::new()
         .name("remote-lock".into())
         .spawn(move || watch_lock(&*screen, &changes))
+        .map_err(|e| e.to_string())?;
+    let (screen, changes) = (platform.clone(), reply_tx.clone());
+    let shown: Vec<u32> = displays.iter().map(|d| d.id).collect();
+    std::thread::Builder::new()
+        .name("remote-modes".into())
+        .spawn(move || watch_modes(&*screen, &shown, &changes))
         .map_err(|e| e.to_string())?;
     let worker_connection = connection.clone();
     std::thread::Builder::new()
@@ -640,6 +682,11 @@ pub async fn run(
                     Control::Power { action } => {
                         let _ = jobs.send(Job::Power(action));
                     }
+                    Control::SetMode { display, size } => {
+                        if displays.iter().any(|d| d.id == display) {
+                            let _ = jobs.send(Job::Resize(display, size));
+                        }
+                    }
                     Control::PowerTimer { action: None, .. } => timer.cancel(),
                     Control::PowerTimer { action: Some(action), minutes } => {
                         // The session, and with it its platform, may be gone by then.
@@ -714,6 +761,12 @@ pub async fn run(
                 }
             }
             Some(message) = replies.recv() => {
+                if let Control::Modes { display, size: [width, height], .. } = message {
+                    // What the next picture is made from.
+                    if let Some(known) = displays.iter_mut().find(|d| d.id == display) {
+                        (known.width, known.height) = (width, height);
+                    }
+                }
                 if let Err(e) = write_message(&mut control_tx, &message).await {
                     break Err(e);
                 }
@@ -852,6 +905,9 @@ mod tests {
         }
     }
     impl Platform for FakePlatform {
+        fn size(&self, _display: u32) -> Option<Size> {
+            Some([3840, 2160])
+        }
         fn supports_hevc(&self) -> bool {
             true
         }
@@ -1195,9 +1251,10 @@ mod tests {
         write_message(&mut controller.control_tx, &Control::Ping { sent_us: 42 })
             .await
             .unwrap();
-        // The plan for switching off, which there is none of, comes unasked.
+        // The resolution and the plan for switching off, which there is none
+        // of, come unasked.
         let mut told = vec![];
-        for _ in 0..2 {
+        for _ in 0..3 {
             let message: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
                 .await
                 .unwrap();
@@ -1209,6 +1266,13 @@ mod tests {
             left_s: 0,
         };
         assert!(told.contains(&no_plan), "{told:?}");
+        let modes = Control::Modes {
+            display: 7,
+            size: [3840, 2160],
+            original: [3840, 2160],
+            sizes: vec![],
+        };
+        assert!(told.contains(&modes), "{told:?}");
 
         controller.connection.close(0u32.into(), b"bye");
         assert_eq!(running.await.unwrap(), Ok(()));

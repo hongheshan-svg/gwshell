@@ -1,9 +1,10 @@
 //! Linux host for X11 sessions: MIT-SHM capture plus software encoding.
 
 use super::input::{DisplayArea, Injector};
+use super::resolution::{self, Resizer};
 use super::software::{self, Grabber, Picture};
 use super::{
-    AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, VideoSink, VideoStream,
+    AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, Size, VideoSink, VideoStream,
 };
 use crate::remote::protocol::{Control, Cursor, Display};
 use parking_lot::Mutex;
@@ -13,7 +14,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
-use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::ImageFormat;
@@ -22,6 +23,9 @@ use x11rb::rust_connection::RustConnection;
 
 /// From the first report to the look at the screen.
 const SETTLE: Duration = Duration::from_millis(1);
+
+/// Until the displays are where they belong after a change.
+const REARRANGE: Duration = Duration::from_millis(100);
 
 /// Kept open, as the pointer is asked for many times a second.
 #[derive(Default)]
@@ -43,22 +47,23 @@ impl LinuxPlatform {
     }
 }
 
-struct MonitorInfo {
-    name: String,
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
-    primary: bool,
+pub struct MonitorInfo {
+    pub name: String,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub primary: bool,
+    pub output: Option<u32>,
 }
 
-fn connect() -> Result<(RustConnection, u32), String> {
+pub fn connect() -> Result<(RustConnection, u32), String> {
     let (connection, screen) = x11rb::connect(None).map_err(|e| e.to_string())?;
     let root = connection.setup().roots[screen].root;
     Ok((connection, root))
 }
 
-fn monitors(connection: &RustConnection, root: u32) -> Result<Vec<MonitorInfo>, String> {
+pub fn monitors(connection: &RustConnection, root: u32) -> Result<Vec<MonitorInfo>, String> {
     let reply = connection
         .randr_get_monitors(root, true)
         .map_err(|e| e.to_string())?
@@ -75,6 +80,7 @@ fn monitors(connection: &RustConnection, root: u32) -> Result<Vec<MonitorInfo>, 
             width: m.width,
             height: m.height,
             primary: m.primary,
+            output: m.outputs.first().copied(),
         })
         .collect())
 }
@@ -139,6 +145,7 @@ impl Drop for Segment {
 }
 
 struct X11Grabber {
+    id: u32,
     connection: RustConnection,
     root: u32,
     monitor: MonitorInfo,
@@ -151,6 +158,10 @@ struct X11Grabber {
 impl X11Grabber {
     fn open(id: u32) -> Result<Self, String> {
         let (connection, root) = connect()?;
+        // Asked for before looking, so that no change is missed.
+        connection
+            .randr_select_input(root, NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE)
+            .map_err(|e| e.to_string())?;
         let monitor = monitors(&connection, root)?
             .into_iter()
             .nth(id as usize)
@@ -165,6 +176,7 @@ impl X11Grabber {
         attached?;
         let damage = watch(&connection, root);
         Ok(Self {
+            id,
             connection,
             root,
             monitor,
@@ -174,8 +186,9 @@ impl X11Grabber {
         })
     }
 
-    /// Wait until something is drawn anywhere, or `wait` is over.
-    fn rest(&self, wait: Duration) -> Result<(), String> {
+    /// Wait until something is drawn anywhere, or `wait` is over. True when
+    /// the displays were arranged anew.
+    fn rest(&self, wait: Duration) -> Result<bool, String> {
         let until = Instant::now() + wait;
         let mut drawn = false;
         loop {
@@ -184,18 +197,22 @@ impl X11Grabber {
                 .poll_for_event()
                 .map_err(|e| e.to_string())?
             {
-                drawn |= matches!(event, Event::DamageNotify(_));
+                match event {
+                    Event::DamageNotify(_) => drawn = true,
+                    Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => return Ok(true),
+                    _ => {}
+                }
             }
             if drawn {
                 break;
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Ok(());
+                return Ok(false);
             }
             let Some(_) = self.damage else {
                 std::thread::sleep(left);
-                return Ok(());
+                return Ok(false);
             };
             let mut socket = libc::pollfd {
                 fd: self.connection.stream().as_raw_fd(),
@@ -211,7 +228,7 @@ impl X11Grabber {
             // Programs draw in several steps; half a picture helps nobody.
             std::thread::sleep(SETTLE);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -226,7 +243,11 @@ fn watch(connection: &RustConnection, root: u32) -> Option<u32> {
 
 impl Grabber for X11Grabber {
     fn grab(&mut self, picture: &mut Picture, wait: Duration) -> Result<bool, String> {
-        self.rest(wait)?;
+        if self.rest(wait)? {
+            // Looking at where it was would fail, or show another display.
+            std::thread::sleep(REARRANGE);
+            *self = Self::open(self.id)?;
+        }
         if let Some(damage) = self.damage {
             // From here on it reports again. Before looking, so that nothing
             // drawn meanwhile is missed.
@@ -385,6 +406,14 @@ impl Platform for LinuxPlatform {
         } else {
             Err("the session could not be locked".into())
         }
+    }
+
+    fn sizes(&self, display: u32) -> Vec<Size> {
+        resolution::sizes(display)
+    }
+
+    fn resizer(&self, display: u32) -> Result<Box<dyn Resizer>, String> {
+        resolution::open(display)
     }
 
     fn displays(&self) -> Result<Vec<Display>, String> {

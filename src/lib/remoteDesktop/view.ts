@@ -24,6 +24,7 @@ export interface ViewState {
 
 type HostEvent =
   | { t: 'displays'; displays: RemoteDisplay[] }
+  | { t: 'modes'; display: number }
   | { t: 'cursor'; cursor: RemoteCursor }
   | { t: 'other' };
 
@@ -36,6 +37,8 @@ export class RemoteView {
   private readonly subscribers = new Set<() => void>();
   private readonly outbox: Outbox;
   private viewOnly: boolean;
+  /** Displays are numbered anew on every connection. */
+  private shown: number;
   private unlisten: UnlistenFn[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   /** Bumped on every attempt, so late callbacks can tell. */
@@ -44,6 +47,7 @@ export class RemoteView {
   constructor(private readonly setup: ViewSetup) {
     this.outbox = new Outbox(setup.tabId);
     this.viewOnly = setup.viewOnly;
+    this.shown = setup.display.id;
   }
 
   subscribe = (notify: () => void) => {
@@ -76,9 +80,13 @@ export class RemoteView {
         // The main window has the connection back.
         else if (event.t === 'displays') {
           const display = sameDisplay(this.setup.display, event.displays);
-          if (display) void this.open(display.id);
-          else this.lose('remote_view_gone');
+          if (display) {
+            this.shown = display.id;
+            void this.open(display.id);
+          } else this.lose('remote_view_gone');
         }
+        // It has another resolution or place now.
+        else if (event.t === 'modes' && event.display === this.shown) void this.open(this.shown);
       }),
       listen(`remote-exit-${tabId}`, () => this.lose('remote_view_lost')),
       listen<boolean>(`remote-view-only-${tabId}`, (e) => {

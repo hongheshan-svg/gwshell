@@ -224,6 +224,17 @@ assert.deepEqual(changed.mini, DEFAULT_SHORTCUTS.mini, 'one without a modifier i
 assert.deepEqual(changed.toolbar, ['AltLeft', 'KeyT']);
 assert.deepEqual(parseShortcuts('nonsense'), DEFAULT_SHORTCUTS);
 
+const { chooseSize } = loadTs('src/lib/remoteDesktop/prefs.ts');
+const modes = { original: [1920, 1080], sizes: [[3840, 2160], [2560, 1600], [2560, 1440], [1920, 1080], [1024, 768]] }; // prettier-ignore
+assert.deepEqual(chooseSize('', modes, [2560, 1440]), [1920, 1080]);
+assert.deepEqual(chooseSize('1024x768', modes, [2560, 1440]), [1024, 768]);
+assert.deepEqual(chooseSize('1x1', modes, [2560, 1440]), [1920, 1080], 'gone meanwhile');
+assert.deepEqual(chooseSize('fit', modes, [2560, 1440]), [2560, 1440]);
+assert.deepEqual(chooseSize('fit', modes, [2880, 1800]), [2560, 1600], 'the shape comes first');
+assert.deepEqual(chooseSize('fit', { original: [1920, 1080], sizes: [] }, [800, 600]), [1920, 1080]); // prettier-ignore
+assert.equal(parsePrefs('{"hostSize":"fit"}').hostSize, 'fit');
+assert.equal(parsePrefs('{"hostSize":"<b>"}').hostSize, '');
+
 const { nextZoom } = loadTs('src/lib/remoteDesktop/prefs.ts');
 assert.deepEqual([nextZoom(1, -1), nextZoom(1, 1), nextZoom(4, 1)], [1, 1.25, 4]);
 assert.equal(parsePrefs('{"mouseSpeed":99}').mouseSpeed, 1);

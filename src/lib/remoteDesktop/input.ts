@@ -2,6 +2,9 @@
 
 import type { PadMessage } from './gamepad';
 
+/** Width and height in pixels. */
+export type ScreenSize = [width: number, height: number];
+
 export type PowerAction = 'restart' | 'shutdown';
 
 export type RemoteMessage =
@@ -14,6 +17,7 @@ export type RemoteMessage =
   | { t: 'silence'; on: boolean }
   | { t: 'power'; action: PowerAction }
   | { t: 'power_timer'; action: PowerAction | null; minutes: number }
+  | { t: 'set_mode'; display: number; size: ScreenSize | null }
   | { t: 'mouse_button'; button: 'left' | 'middle' | 'right' | 'back' | 'forward'; down: boolean }
   | { t: 'scroll'; dx: number; dy: number }
   | { t: 'key'; code: string; down: boolean }

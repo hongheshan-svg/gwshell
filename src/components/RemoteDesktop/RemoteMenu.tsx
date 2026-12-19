@@ -2,10 +2,21 @@ import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Sel, Toggle } from '../Settings/SettingsControls';
 import type { RemoteDisplay, RemoteSession, RemoteState } from '../../lib/remoteDesktop/session';
-import { bitrateFor, MAX_BITRATE_MBPS, MIN_OPACITY, ZOOMS } from '../../lib/remoteDesktop/prefs';
+import {
+  bitrateFor,
+  MAX_BITRATE_MBPS,
+  MIN_OPACITY,
+  sizeName,
+  ZOOMS,
+} from '../../lib/remoteDesktop/prefs';
 import { clock } from '../../lib/remoteDesktop/clock';
 import { canRecord } from '../../lib/remoteDesktop/recording';
-import { LOCAL_MAC, LOCAL_WINDOWS, type PowerAction } from '../../lib/remoteDesktop/input';
+import {
+  LOCAL_MAC,
+  LOCAL_WINDOWS,
+  type PowerAction,
+  type ScreenSize,
+} from '../../lib/remoteDesktop/input';
 
 /** Minutes until the other computer goes off. */
 const POWER_DELAYS = [0, 10, 30, 60, 120, 240];
@@ -54,6 +65,17 @@ export const RemoteMenu: React.FC<{
       : t('remote_power_confirm');
     if (await ask(title, warning)) session.power(action, wait);
   };
+  const modes = state.modes[session.shownDisplay()?.id ?? -1];
+  const label = ([width, height]: ScreenSize) => `${width}×${height}`;
+  const sizes = modes
+    ? [
+        { value: '', label: t('remote_host_size_own', { size: label(modes.original) }) },
+        { value: 'fit', label: t('remote_host_size_fit') },
+        ...modes.sizes
+          .filter((s) => sizeName(s) !== sizeName(modes.original))
+          .map((s) => ({ value: sizeName(s), label: label(s) })),
+      ]
+    : [];
   // The main picture has its display already.
   const others = state.displays.filter(
     (d) => d.id !== session.shownDisplay()?.id && !state.windows.some((w) => w.display === d.id),
@@ -99,6 +121,19 @@ export const RemoteMenu: React.FC<{
           t('remote_record_desc'),
         )}
       {row(t('remote_actual_size'), prefs.actualSize, (on) => session.setPrefs({ actualSize: on }))}
+      {modes && modes.sizes.length > 1 && !state.watching && (
+        <>
+          <div className="remote-menu-row">
+            <span>{t('remote_host_size')}</span>
+            <Sel
+              value={sizes.some((s) => s.value === prefs.hostSize) ? prefs.hostSize : ''}
+              options={sizes}
+              onChange={(hostSize) => session.setPrefs({ hostSize })}
+            />
+          </div>
+          <small>{t('remote_host_size_desc')}</small>
+        </>
+      )}
       <div className="remote-menu-row">
         <span>{`${t('remote_zoom')} ${Math.round(zoom * 100)}%`}</span>
         <button
