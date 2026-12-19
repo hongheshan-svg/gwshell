@@ -12,6 +12,7 @@ use super::log::{self, Visit};
 use super::notes::{self, Board};
 use super::protocol::{
     read_message, write_message, Control, RejectReason, Secret, ALPN, MAX_CONTROL_LEN, MAX_VIEWS,
+    WAKE_ALPN,
 };
 use super::servers::Servers;
 use super::sound::{self, Incoming};
@@ -20,9 +21,10 @@ use super::timer::Timer;
 use super::tunnel;
 use super::unattended::{self, ServiceState, Setup};
 use super::visitors::{is_temporary, Visitors};
-use super::{host, rendezvous};
+use super::{host, rendezvous, wake_helper};
 use crate::crypto::{decrypt_secret, encrypt_secret};
 use crate::database::Database;
+use crate::session::SessionType;
 use crate::state::AppState;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, SecretKey};
@@ -75,6 +77,14 @@ struct HostConfig {
     idle_minutes: u32,
     /// Lock the screen after every session, whatever the controller wants.
     lock_at_end: bool,
+    /// Send Wake-on-LAN packets for other computers of the user. Only a few
+    /// of them, only after the permanent password, so it is on from the start.
+    #[serde(default = "yes")]
+    wake_helper: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// The host settings the user can switch.
@@ -93,6 +103,7 @@ pub struct HostOptions {
     pub lock_app: bool,
     pub idle_minutes: u32,
     pub lock_at_end: bool,
+    pub wake_helper: bool,
 }
 
 /// Who is connected to this computer.
@@ -168,6 +179,7 @@ impl HostConfig {
             lock_app: self.lock_app,
             idle_minutes: self.idle_minutes,
             lock_at_end: self.lock_at_end,
+            wake_helper: self.wake_helper,
         }
     }
 }
@@ -261,6 +273,8 @@ pub struct RemoteManager {
     /// Serialises start/stop/reconfigure.
     host_change: tokio::sync::Mutex<()>,
     limiter: Arc<AttemptLimiter>,
+    /// Requests to wake computers for others.
+    wakes: wake_helper::Throttle,
     busy: Arc<AtomicBool>,
     visitors: Mutex<Visitors>,
     asking: Mutex<Option<Asking>>,
@@ -325,6 +339,7 @@ fn load_config(db: &Database) -> Result<HostConfig, String> {
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or(HostConfig {
             sync_clipboard: true,
+            wake_helper: true,
             ..Default::default()
         });
     config.password = decrypt_secret(&config.password);
@@ -500,6 +515,41 @@ impl RemoteManager {
         Ok(endpoint)
     }
 
+    /// Ask the other saved computers to wake one in their network; how many
+    /// sent the packets. They are not told anything else about it.
+    pub async fn wake_through_helpers(
+        &self,
+        state: &Arc<AppState>,
+        target: &str,
+        addresses: Vec<String>,
+    ) -> Result<usize, String> {
+        let target = target.to_string();
+        let owned = state.clone();
+        // Decrypted like for a connection; never leaves the backend.
+        let helpers = tokio::task::spawn_blocking(move || {
+            let sessions = owned.sessions.lock();
+            let mut codes = std::collections::HashSet::new();
+            sessions
+                .iter()
+                .filter(|s| s.session_type == SessionType::RemoteDesktop && s.id != target)
+                .filter_map(|s| {
+                    let code = s.host.clone()?;
+                    let password = s.password.clone().filter(|p| !p.is_empty())?;
+                    codes
+                        .insert(code.clone())
+                        .then_some(wake_helper::Helper { code, password })
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if helpers.is_empty() {
+            return Ok(0);
+        }
+        let (endpoint, servers) = self.endpoint(state).await?;
+        Ok(wake_helper::ask_all(&endpoint, &servers, helpers, &device_name(), &addresses).await)
+    }
+
     pub async fn servers(&self, state: &Arc<AppState>) -> Result<Servers, String> {
         blocking(state, load_servers).await
     }
@@ -613,6 +663,7 @@ impl RemoteManager {
             config.lock_app = options.lock_app;
             config.idle_minutes = options.idle_minutes;
             config.lock_at_end = options.lock_at_end;
+            config.wake_helper = options.wake_helper;
             // The service has no window to show or ask anything in.
             config.temporary = options.temporary && !options.unattended;
             config.temporary_only = options.temporary_only && config.temporary;
@@ -819,6 +870,8 @@ impl RemoteManager {
             lock_app: false,
             idle_minutes: 0,
             lock_at_end: setup.lock_at_end,
+            // The service takes no settings of this kind.
+            wake_helper: false,
         };
         let manager = Arc::downgrade(self);
         let notify = Arc::new(move || {
@@ -844,7 +897,11 @@ impl RemoteManager {
     ) -> Result<(), String> {
         host::platform()?;
         let keep_awake = config.keep_awake;
-        endpoint.set_alpns(vec![ALPN.to_vec()]);
+        let mut alpns = vec![ALPN.to_vec()];
+        if config.wake_helper {
+            alpns.push(WAKE_ALPN.to_vec());
+        }
+        endpoint.set_alpns(alpns);
 
         let announcer = {
             let (manager, notify) = (self.clone(), notify.clone());
@@ -890,6 +947,22 @@ impl RemoteManager {
                             return;
                         };
                         let name = device_name();
+                        if connection.alpn() == WAKE_ALPN {
+                            // Not a session: it never gets near one.
+                            let _ = wake_helper::serve(
+                                &endpoint,
+                                connection,
+                                config.wake_helper && config.accepts(false),
+                                &config.password,
+                                &name,
+                                &manager.limiter,
+                                &manager.wakes,
+                                wake_helper::send_for_real(),
+                            )
+                            .await;
+                            drop(slot);
+                            return;
+                        }
                         let peer = *connection.remote_id().as_bytes();
                         let asked_for_code = AtomicBool::new(false);
                         let password = |peer: &[u8; 32], temporary: bool| {
@@ -1170,6 +1243,9 @@ impl RemoteManager {
         let rights = Rights {
             files: config.allow_files && !temporary,
             shell: config.allow_shell && !temporary,
+            // As far as the mouse reaches, which a one-time visitor has too.
+            // The service has nobody there to start programs for.
+            apps: !host::UNATTENDED.load(Ordering::Acquire),
         };
         let (offer, offering) = mpsc::unbounded_channel();
         // The controller has the mouse too, so it could pick any file itself.
@@ -1506,6 +1582,16 @@ impl RemoteManager {
         let controllers = self.controllers.lock();
         let controller = controllers.get(id).ok_or("not connected")?;
         Ok(controller.connection.clone())
+    }
+
+    pub async fn list_apps(&self, id: &str) -> Result<Vec<super::apps::App>, String> {
+        let connection = self.connection(id)?;
+        bulk::list_apps(&connection).await
+    }
+
+    pub async fn start_app(&self, id: &str, app: String) -> Result<(), String> {
+        let connection = self.connection(id)?;
+        bulk::start_app(&connection, app).await
     }
 
     pub async fn list_files(&self, id: &str, path: Option<String>) -> Result<Listing, String> {
@@ -1894,6 +1980,7 @@ mod tests {
             max_bitrate_kbps: 20_000,
             max_edge,
             hevc: false,
+            colour: false,
         };
         let dump = |name: &str, data: &[u8]| {
             if let Some(dir) = std::env::var_os("GWSHELL_DUMP") {

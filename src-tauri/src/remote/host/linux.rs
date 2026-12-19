@@ -408,6 +408,11 @@ impl Platform for LinuxPlatform {
         }
     }
 
+    /// The ramps of the displays go black, which captures do not see.
+    fn privacy_screen(&self) -> Result<Box<dyn Send>, String> {
+        Ok(Box::new(super::gamma::open()?))
+    }
+
     fn sizes(&self, display: u32) -> Vec<Size> {
         resolution::sizes(display)
     }
@@ -429,6 +434,10 @@ impl Platform for LinuxPlatform {
                 primary: m.primary,
             })
             .collect())
+    }
+
+    fn supports_colour(&self) -> bool {
+        true
     }
 
     fn start_video(

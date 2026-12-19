@@ -5,6 +5,11 @@ export const HEADER_LEN = 18;
 
 export interface RemoteFrame {
   codec: 'h264' | 'hevc';
+  /**
+   * The colour of the main picture with this `sequence`, not one of its own;
+   * a picture of `width` x 2 `height`.
+   */
+  colour: boolean;
   keyframe: boolean;
   sequence: number;
   captureUs: number;
@@ -16,10 +21,12 @@ export interface RemoteFrame {
 export function parseFrame(buffer: ArrayBuffer): RemoteFrame | null {
   if (buffer.byteLength <= HEADER_LEN) return null;
   const view = new DataView(buffer);
-  const codec = view.getUint8(0);
+  const first = view.getUint8(0);
+  const codec = first & 0x7f;
   if (codec !== 1 && codec !== 2) return null;
   return {
     codec: codec === 1 ? 'h264' : 'hevc',
+    colour: (first & 0x80) !== 0,
     keyframe: (view.getUint8(1) & 1) !== 0,
     sequence: view.getUint32(2),
     captureUs: Number(view.getBigUint64(6)),

@@ -22,6 +22,8 @@ export interface VideoPrefs {
   showNetwork: boolean;
   /** Never HEVC, for decoders that struggle with it. */
   h264Only: boolean;
+  /** Full colour for pictures that hold still, where the host can make it. */
+  trueColour: boolean;
   /** Send Command as Command and Control as Control, whatever the system. */
   keepModifiers: boolean;
   /** The pointer cannot leave the window. */
@@ -46,6 +48,7 @@ export const DEFAULT_PREFS: VideoPrefs = {
   hideToolbar: false,
   showNetwork: false,
   h264Only: false,
+  trueColour: true,
   keepModifiers: false,
   confinePointer: false,
   miniOpacity: 1,
@@ -103,6 +106,7 @@ export function parsePrefs(json: string | null): VideoPrefs {
     hideToolbar: saved.hideToolbar === true,
     showNetwork: saved.showNetwork === true,
     h264Only: saved.h264Only === true,
+    trueColour: saved.trueColour !== false,
     keepModifiers: saved.keepModifiers === true,
     confinePointer: saved.confinePointer === true,
     miniOpacity:

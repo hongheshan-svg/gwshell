@@ -44,6 +44,8 @@ export type RemoteMessage =
       max_bitrate_kbps: number;
       max_edge: number;
       hevc: boolean;
+      /** Also send the full colour of pictures that hold still. */
+      colour?: boolean;
     };
 
 export const LOCAL_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac');

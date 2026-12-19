@@ -1,5 +1,13 @@
 // Decodes one stream of frames and paints it on a canvas of its own.
 
+import {
+  ColourMixer,
+  ColourPairing,
+  colourAvailable,
+  matrixOf,
+  readTint,
+  type Tint,
+} from './colour';
 import { codecString, parseFrame, type RemoteFrame } from './video';
 
 /** Frames the decoder may hold before we jump ahead to a fresh keyframe. */
@@ -27,14 +35,43 @@ export class RemotePicture {
   /** Told after every painted picture, while something records. */
   onFrame: (() => void) | null = null;
 
+  /** Full-resolution colour is asked for, so pictures are kept to combine. */
+  private colourOn = false;
+  private readonly pairing = new ColourPairing();
+  private mixer: ColourMixer | null = null;
+  private mixerFailed = false;
+  private tintDecoder: VideoDecoder | null = null;
+  private tintCodec = '';
+  /** The picture on screen, kept to be combined with its colour. */
+  private held: { sequence: number; frame: VideoFrame } | null = null;
+  private tint: { sequence: number; luma: Tint } | null = null;
+  /** Sequence numbers by capture time, as the decoder only hands back that. */
+  private readonly sequences = new Map<number, number>();
+
   constructor(
     private readonly requestKeyframe: () => void,
     private readonly onPainted: () => void,
   ) {}
 
+  /** Whether to keep what colour pictures need. Only with WebGL2. */
+  setColour(on: boolean) {
+    this.colourOn = on && colourAvailable() && !this.mixerFailed;
+    if (!this.colourOn) this.dropColour();
+  }
+
   push(buffer: ArrayBuffer) {
     const frame = parseFrame(buffer);
     if (!frame) return;
+    if (frame.colour) {
+      this.pushColour(frame);
+      return;
+    }
+    if (this.colourOn) {
+      this.pairing.mainArrived(frame.sequence);
+      this.sequences.set(frame.captureUs, frame.sequence);
+      if (this.sequences.size > 64) this.sequences.delete(this.sequences.keys().next().value ?? 0);
+      this.tint = null;
+    }
     const expected = this.nextSequence;
     this.nextSequence = (frame.sequence + 1) >>> 0;
     if (expected !== null && expected !== frame.sequence) this.needKeyframe = true;
@@ -69,6 +106,7 @@ export class RemotePicture {
    */
   restart() {
     this.needKeyframe = true;
+    this.dropColour();
   }
 
   /** Call once a second: asks again if needed. Returns the pictures painted. */
@@ -81,11 +119,113 @@ export class RemotePicture {
   }
 
   reset() {
+    this.dropColour();
+    this.mixer?.dispose();
+    this.mixer = null;
     this.resetDecoder();
     this.latest?.close();
     this.latest = null;
     this.nextSequence = null;
     this.keyframeAskedAt = 0;
+  }
+
+  private pushColour(frame: RemoteFrame) {
+    // Only of the newest picture, and only while it is wanted.
+    if (!this.colourOn || !frame.keyframe || !this.pairing.colourArrived(frame.sequence)) return;
+    if (this.tintDecoder && this.tintDecoder.decodeQueueSize > 1) return;
+    try {
+      const codec = codecString('h264', frame.data);
+      if (!codec) return;
+      const key = `${codec} ${frame.width}x${frame.height}`;
+      if (this.tintDecoder?.state !== 'configured' || key !== this.tintCodec) {
+        this.closeTintDecoder();
+        const decoder = new VideoDecoder({
+          output: (picture) => {
+            if (this.tintDecoder === decoder) void this.tintDecoded(picture);
+            else picture.close();
+          },
+          error: () => {
+            if (this.tintDecoder === decoder) this.closeTintDecoder();
+          },
+        });
+        decoder.configure({
+          codec,
+          codedWidth: frame.width,
+          codedHeight: frame.height * 2,
+          optimizeForLatency: true,
+        });
+        this.tintDecoder = decoder;
+        this.tintCodec = key;
+      }
+      // Named by the picture it is of, which is what it gets back.
+      this.tintDecoder?.decode(
+        new EncodedVideoChunk({ type: 'key', timestamp: frame.sequence, data: frame.data }),
+      );
+    } catch (error) {
+      // The main picture is there anyway.
+      console.error('Remote colour picture failed to decode:', error);
+      this.closeTintDecoder();
+    }
+  }
+
+  private async tintDecoded(picture: VideoFrame) {
+    // Wrapped around only in theory: 2^32 pictures.
+    const sequence = picture.timestamp;
+    const decoder = this.tintDecoder;
+    try {
+      const luma = await readTint(picture);
+      if (this.tintDecoder !== decoder) return;
+      this.tint = { sequence, luma };
+      this.combine();
+    } catch (error) {
+      this.giveUpColour(error);
+    } finally {
+      picture.close();
+    }
+  }
+
+  /** The main picture it is, then. */
+  private giveUpColour(error: unknown) {
+    console.error('Remote colour could not be combined:', error);
+    this.mixerFailed = true;
+    this.setColour(false);
+  }
+
+  /** Paint the colour over the picture, if both are here and belong together. */
+  private combine() {
+    const { held, tint } = this;
+    if (tint?.sequence !== held?.sequence || !held || !tint || !this.pairing.ready()) return;
+    this.pairing.spent();
+    try {
+      this.mixer ??= new ColourMixer();
+      const matrix = matrixOf(held.frame.colorSpace.matrix);
+      this.mixer.draw(held.frame, tint.luma, matrix);
+      const { canvas } = this.mixer;
+      if (this.canvas.width !== canvas.width || this.canvas.height !== canvas.height) {
+        this.canvas.width = canvas.width;
+        this.canvas.height = canvas.height;
+      }
+      this.context?.drawImage(canvas, 0, 0);
+      this.onFrame?.();
+    } catch (error) {
+      this.giveUpColour(error);
+    }
+    this.tint = null;
+  }
+
+  private closeTintDecoder() {
+    const decoder = this.tintDecoder;
+    this.tintDecoder = null;
+    if (decoder && decoder.state !== 'closed') decoder.close();
+  }
+
+  private dropColour() {
+    this.closeTintDecoder();
+    this.held?.frame.close();
+    this.held = null;
+    this.tint = null;
+    this.sequences.clear();
+    this.pairing.reset();
   }
 
   private askForKeyframe() {
@@ -159,11 +299,20 @@ export class RemotePicture {
       this.canvas.height = height;
     }
     this.context?.drawImage(frame, 0, 0);
-    frame.close();
+    const sequence = this.colourOn ? this.sequences.get(frame.timestamp) : undefined;
+    if (sequence === undefined) {
+      frame.close();
+    } else {
+      // Kept for its colour, which may arrive any moment.
+      this.held?.frame.close();
+      this.held = { sequence, frame };
+      this.pairing.mainShown(sequence);
+    }
     this.paintedAt = performance.now();
     this.painted += 1;
     this.onPainted();
     this.onFrame?.();
+    this.combine();
   }
 }
 

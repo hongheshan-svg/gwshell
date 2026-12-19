@@ -18,6 +18,17 @@ pub fn own_addresses() -> Vec<String> {
     found
 }
 
+/// Exactly `aa:bb:cc:dd:ee:ff`, and not a broadcast or empty address. What
+/// other computers ask this one to send must pass this.
+pub fn is_hardware_address(address: &str) -> bool {
+    let parts: Vec<&str> = address.split(':').collect();
+    let hex = |p: &&str| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit());
+    parts.len() == 6
+        && parts.iter().all(hex)
+        && !parts.iter().all(|p| *p == "00")
+        && !parts.iter().all(|p| p.eq_ignore_ascii_case("ff"))
+}
+
 fn magic_packet(address: &str) -> Option<Vec<u8>> {
     let mac: Vec<u8> = address
         .split(':')
@@ -70,6 +81,25 @@ mod tests {
         assert_eq!(packet[96..], [0x01, 0x23, 0x45, 0x67, 0x89, 0xab]);
         for bad in ["", "01:23", "zz:23:45:67:89:ab", "01:23:45:67:89:ab:cd"] {
             assert!(magic_packet(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn checks_hardware_addresses_strictly() {
+        assert!(is_hardware_address("01:23:45:67:89:aB"));
+        let bad = [
+            "",
+            "1:2:3:4:5:6",
+            "01:23:45:67:89",
+            "01:23:45:67:89:ab:cd",
+            "zz:23:45:67:89:ab",
+        ];
+        for bad in bad.into_iter().chain([
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            "+1:23:45:67:89:ab",
+        ]) {
+            assert!(!is_hardware_address(bad), "{bad}");
         }
     }
 }

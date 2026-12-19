@@ -10,6 +10,7 @@ import {
   ZOOMS,
 } from '../../lib/remoteDesktop/prefs';
 import { clock } from '../../lib/remoteDesktop/clock';
+import { colourAvailable } from '../../lib/remoteDesktop/colour';
 import { canRecord } from '../../lib/remoteDesktop/recording';
 import {
   LOCAL_MAC,
@@ -174,6 +175,15 @@ export const RemoteMenu: React.FC<{
         (on) => session.setPrefs({ h264Only: on }),
         t('remote_h264_only_desc'),
       )}
+      {state.colour &&
+        prefs.maxEdge === 0 &&
+        colourAvailable() &&
+        row(
+          t('remote_true_colour'),
+          prefs.trueColour,
+          (on) => session.setPrefs({ trueColour: on }),
+          t('remote_true_colour_desc'),
+        )}
       {LOCAL_MAC !== state.remoteMac &&
         row(
           t('remote_swap_modifiers'),

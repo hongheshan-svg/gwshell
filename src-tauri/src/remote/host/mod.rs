@@ -1,7 +1,11 @@
 //! The controlled side: screen capture, encoding and input injection.
 
 pub mod audio;
+#[cfg(any(test, not(target_os = "macos")))]
+mod colour;
 pub mod gamepad;
+#[cfg(any(test, target_os = "linux"))]
+pub mod gamma;
 pub mod input;
 pub mod keymap;
 #[cfg(target_os = "linux")]
@@ -43,6 +47,8 @@ pub struct EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// Also make the colour pictures of `VideoEvent::Colour`.
+    pub colour: bool,
 }
 
 impl EncoderConfig {
@@ -71,6 +77,10 @@ pub struct EncodedFrame {
 
 pub enum VideoEvent {
     Frame(EncodedFrame),
+    /// The full-resolution colour of the last frame, once the screen has held
+    /// still for a while. Always a keyframe of a stream of its own.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Colour(EncodedFrame),
     /// The capture ended on its own, e.g. permission revoked mid-session.
     Stopped(String),
     /// The size of the frames that follow, where it is not the one asked for.
@@ -115,6 +125,10 @@ pub type AudioStream = Box<dyn Send>;
 pub trait Platform: Send + Sync {
     fn displays(&self) -> Result<Vec<Display>, String>;
     fn supports_hevc(&self) -> bool {
+        false
+    }
+    /// Whether `EncoderConfig::colour` is honoured.
+    fn supports_colour(&self) -> bool {
         false
     }
     fn start_video(
@@ -472,6 +486,7 @@ mod live_host {
             height: own[1] & !1,
             fps: 60,
             bitrate_kbps: 5_000,
+            colour: false,
         };
         let (tx, rx) = mpsc::channel();
         let sink: VideoSink = Arc::new(move |event| {
@@ -521,6 +536,7 @@ mod live_host {
             height: display.height & !1,
             fps: 60,
             bitrate_kbps: 20_000,
+            colour: false,
         };
         let (tx, rx) = mpsc::channel();
         let sink: VideoSink = Arc::new(move |event| {
@@ -616,5 +632,25 @@ mod live_host {
         // Machines without a sound device are fine; just say so.
         let sound = platform.start_audio(Box::new(|_| {}));
         println!("sound: {:?}", sound.map(|_| "started"));
+    }
+
+    /// Blacks the ramps out and back. A server without ramps (Xvfb) is fine.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "darkens the display for a moment"]
+    fn the_privacy_screen_goes_and_comes_back() {
+        let platform = platform().unwrap();
+        match platform.privacy_screen() {
+            Ok(screen) => {
+                let hold = std::env::var("HOLD").ok().and_then(|s| s.parse().ok());
+                std::thread::sleep(Duration::from_millis(hold.unwrap_or(300)));
+                drop(screen);
+                println!("ramps set and restored");
+            }
+            Err(error) => {
+                assert_eq!(error, "no_privacy_screen");
+                println!("no ramps on this display");
+            }
+        }
     }
 }

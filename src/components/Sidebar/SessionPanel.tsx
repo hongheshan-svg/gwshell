@@ -14,6 +14,7 @@ import {
   X,
   ScrollText,
   Pencil,
+  AppWindow,
 } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
 import { useConfirm } from '../../hooks/useConfirm';
@@ -21,6 +22,7 @@ import { openNewAssetModal } from '../../lib/newAssetAction';
 import { focusTerminalTab } from '../../lib/terminalLifecycle';
 import { NewAssetMenu } from './NewAssetMenu';
 import { EmptyIllustration, GroupFolderIcon, ProtocolIcon } from '../Icons/BrandIcons';
+import { loadFavourites, wishToStart, type RemoteApp } from '../../lib/remoteDesktop/apps';
 import type { SessionConfig } from '../../types';
 
 export const SessionPanel: React.FC = () => {
@@ -55,6 +57,9 @@ export const SessionPanel: React.FC = () => {
     return () => document.removeEventListener('mousedown', handleClick);
   }, [contextMenu]);
 
+  const tabs = useAppStore((s) => s.tabs);
+  const sessionIsOpen = tabs.some((tab) => tab.sessionId === contextMenu?.session.id);
+
   const allSessions = sessions.filter((s) => !s._temporary);
   const groups: Record<string, SessionConfig[]> = {};
   allSessions.forEach((s) => {
@@ -68,7 +73,7 @@ export const SessionPanel: React.FC = () => {
     setExpandedGroups((prev) => ({ ...prev, [name]: !prev[name] }));
   };
 
-  const handleConnect = useCallback((session: SessionConfig) => {
+  const handleConnect = useCallback((session: SessionConfig, startApp?: RemoteApp) => {
     // Release focus from sidebar controls (item or search input) so keyboard
     // input goes straight to the terminal — especially on double-click where
     // the second mousedown would otherwise trap focus on `.session-item`.
@@ -82,6 +87,8 @@ export const SessionPanel: React.FC = () => {
       return;
     }
     const tabId = crypto.randomUUID();
+    // Only a new connection starts it: an open one has been started before.
+    if (startApp) wishToStart(tabId, startApp.id);
     useAppStore.getState().addTab({
       id: tabId,
       sessionId: session.id,
@@ -283,6 +290,20 @@ export const SessionPanel: React.FC = () => {
           >
             <Play size={12} /> {t('table_connect')}
           </button>
+          {contextMenu.session.session_type === 'remotedesktop' &&
+            !sessionIsOpen &&
+            loadFavourites(contextMenu.session.id).map((app) => (
+              <button
+                key={app.id}
+                role="menuitem"
+                onClick={() => {
+                  handleConnect(contextMenu.session, app);
+                  setContextMenu(null);
+                }}
+              >
+                <AppWindow size={12} /> {t('remote_apps_connect_start', { name: app.name })}
+              </button>
+            ))}
           <button
             role="menuitem"
             onClick={() => {

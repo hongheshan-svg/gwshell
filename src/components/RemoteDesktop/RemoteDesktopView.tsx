@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  AppWindow,
   Camera,
   EyeOff,
   FolderOpen,
@@ -30,6 +31,7 @@ import { RemoteFilePanel } from './RemoteFilePanel';
 import { RemoteOffers } from './RemoteOffers';
 import { FPS_CHOICES, nextZoom, SIZES } from '../../lib/remoteDesktop/prefs';
 import { RemoteMenu } from './RemoteMenu';
+import { RemoteAppsPanel } from './RemoteAppsPanel';
 import { RemotePortsPanel } from './RemotePortsPanel';
 import { RemoteTerminalPanel } from './RemoteTerminalPanel';
 import { RemoteUnlockBar } from './RemoteUnlockBar';
@@ -68,6 +70,9 @@ const ERROR_KEYS: Record<string, TranslationKeys> = {
   sas_forbidden: 'remote_err_sas_forbidden',
   no_silence: 'remote_err_silence',
   shell_disabled: 'remote_err_shell',
+  apps_disabled: 'remote_err_apps',
+  apps_locked: 'remote_err_apps_locked',
+  app_unknown: 'remote_err_app_unknown',
   no_privacy_screen: 'remote_err_privacy',
   no_decoder: 'remote_err_no_decoder',
   slow_decoder: 'remote_slow_decoder',
@@ -124,7 +129,7 @@ export const RemoteDesktopView: React.FC<{
   const [shortcuts, setShortcuts] = useState(loadShortcuts);
   const [zoom, setZoom] = useState(1);
   const [wakeError, setWakeError] = useState<string | null>(null);
-  const [panel, setPanel] = useState<'files' | 'terminal' | 'ports' | 'menu' | null>(null);
+  const [panel, setPanel] = useState<'files' | 'terminal' | 'ports' | 'apps' | 'menu' | null>(null);
   /** From the first use on, terminals stay until the session ends. */
   const [terminals, setTerminals] = useState(false);
   const toggle = (name: typeof panel) => setPanel(panel === name ? null : name);
@@ -233,6 +238,12 @@ export const RemoteDesktopView: React.FC<{
     } catch (error) {
       setWakeError(String(error));
     }
+  };
+
+  const wakeSummary = ({ local, helpers }: { local: boolean; helpers: number | null }) => {
+    if (helpers === null) return t('remote_wake_asking');
+    if (helpers === 0) return t(local ? 'remote_wake_no_helper' : 'remote_wake_nothing');
+    return t(local ? 'remote_wake_via' : 'remote_wake_via_only', { count: helpers });
   };
 
   const errorText = (code: string) => {
@@ -480,6 +491,15 @@ export const RemoteDesktopView: React.FC<{
         </button>
         <button
           type="button"
+          disabled={!inControl || !state.apps}
+          onClick={() => toggle('apps')}
+          aria-pressed={panel === 'apps'}
+          title={t(state.apps ? 'remote_apps' : 'remote_err_apps')}
+        >
+          <AppWindow size={14} />
+        </button>
+        <button
+          type="button"
           disabled={state.status !== 'connected'}
           onClick={() => toggle('menu')}
           aria-pressed={panel === 'menu'}
@@ -570,6 +590,14 @@ export const RemoteDesktopView: React.FC<{
           onClose={() => setPanel(null)}
         />
       )}
+      {panel === 'apps' && inControl && state.apps && (
+        <RemoteAppsPanel
+          tabId={tab.id}
+          sessionId={tab.sessionId}
+          explain={errorText}
+          onClose={() => setPanel(null)}
+        />
+      )}
       {panel === 'menu' && state.status === 'connected' && (
         <RemoteMenu
           session={session}
@@ -627,6 +655,9 @@ export const RemoteDesktopView: React.FC<{
                     ? t('remote_reconnecting', { count: state.retry })
                     : t(WAITING[state.status] ?? 'remote_connecting')}
               </span>
+              {state.waking && state.status === 'connecting' && state.wakeSent && (
+                <span role="status">{wakeSummary(state.wakeSent)}</span>
+              )}
               {(state.retry > 0 || state.status === 'asking') && (
                 <button type="submit" className="btn">
                   {t('remote_cancel')}

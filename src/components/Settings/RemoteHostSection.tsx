@@ -37,6 +37,7 @@ interface HostStatus {
   lock_app: boolean;
   idle_minutes: number;
   lock_at_end: boolean;
+  wake_helper: boolean;
   /** Somebody controls this computer, so there is nothing to see or change. */
   guarded: boolean;
   temporary_password: string | null;
@@ -64,6 +65,7 @@ type HostOptions = Pick<
   | 'lock_app'
   | 'idle_minutes'
   | 'lock_at_end'
+  | 'wake_helper'
 >;
 type Switch = Exclude<keyof HostOptions, 'idle_minutes'>;
 
@@ -247,6 +249,7 @@ export const RemoteHostSection: React.FC = () => {
       lock_app,
       idle_minutes,
       lock_at_end,
+      wake_helper,
     } = status;
     const options: HostOptions = {
       enabled,
@@ -262,6 +265,7 @@ export const RemoteHostSection: React.FC = () => {
       lock_app,
       idle_minutes,
       lock_at_end,
+      wake_helper,
       ...patch,
     };
     return run(() => invoke('remote_host_configure', { options, password: newPassword }));
@@ -402,6 +406,8 @@ export const RemoteHostSection: React.FC = () => {
           {option('allow_shell', 'remote_host_shell', 'remote_host_shell_desc')}
           {option('keep_awake', 'remote_host_awake', 'remote_host_awake_desc')}
           {option('lock_at_end', 'remote_host_lock_at_end', 'remote_host_lock_at_end_desc')}
+          {!status.unattended &&
+            option('wake_helper', 'remote_host_wake_helper', 'remote_host_wake_helper_desc')}
           {!status.unattended && (
             <Row label={t('remote_host_idle')} desc={t('remote_host_idle_desc')}>
               <Sel
