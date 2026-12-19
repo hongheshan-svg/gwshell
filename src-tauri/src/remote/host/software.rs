@@ -1,5 +1,6 @@
 //! Capture loop with software H.264, for systems without a hardware path yet.
 
+use super::colour::{self, ColourEncoder};
 use super::{EncodedFrame, EncoderConfig, Gate, VideoEvent, VideoSink, VideoStream};
 use crate::remote::protocol::Codec;
 use openh264::encoder::{
@@ -29,7 +30,7 @@ pub trait Grabber {
 }
 
 /// How many threads to share the work of a frame between.
-fn threads() -> usize {
+pub(super) fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4))
 }
 
@@ -39,8 +40,8 @@ fn step(from: usize, to: usize, at: usize) -> usize {
     centre.saturating_sub(128).min((from - 1) * 256)
 }
 
-struct Yuv {
-    planes: [Vec<u8>; 3],
+pub(super) struct Yuv {
+    pub(super) planes: [Vec<u8>; 3],
     width: usize,
     height: usize,
 }
@@ -64,7 +65,7 @@ impl YUVSource for Yuv {
 }
 
 impl Yuv {
-    fn new(width: usize, height: usize) -> Self {
+    pub(super) fn new(width: usize, height: usize) -> Self {
         let chroma = width / 2 * (height / 2);
         Self {
             planes: [
@@ -78,7 +79,7 @@ impl Yuv {
     }
 
     /// Scale and convert to BT.709 limited range.
-    fn load(&mut self, picture: &Picture) {
+    pub(super) fn load(&mut self, picture: &Picture) {
         if picture.width == 0 || picture.height == 0 {
             return;
         }
@@ -262,7 +263,7 @@ fn set_bitrate(encoder: &mut Encoder, kbps: u32) {
     }
 }
 
-fn encoder(config: EncoderConfig) -> Result<Encoder, String> {
+pub(super) fn encoder(config: EncoderConfig) -> Result<Encoder, String> {
     let settings = H264Config::new()
         .bitrate(BitRate::from_bps(config.bitrate_kbps * 1000))
         .max_frame_rate(FrameRate::from_hz(config.fps as f32))
@@ -285,7 +286,7 @@ fn encoder(config: EncoderConfig) -> Result<Encoder, String> {
 
 /// Cut pictures into slices, as a thread can only work on one of its own. The
 /// wrapper has no setting for it.
-fn share_out(encoder: &mut Encoder) {
+pub(super) fn share_out(encoder: &mut Encoder) {
     let mut params = openh264_sys2::SEncParamExt::default();
     let option = openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT;
     // SAFETY: this option takes a pointer to SEncParamExt, which outlives the
@@ -300,6 +301,62 @@ fn share_out(encoder: &mut Encoder) {
         slices.uiSliceMode = openh264_sys2::SM_FIXEDSLCNUM_SLICE;
         slices.uiSliceNum = threads() as u32;
         api.set_option(option, std::ptr::from_mut(&mut params).cast());
+    }
+}
+
+/// The colour pictures that follow still ones.
+#[derive(Default)]
+struct Tint {
+    encoder: Option<ColourEncoder>,
+    /// When the last picture went out, if its colour is still to come.
+    since: Option<Instant>,
+    /// Not before then: the gate was shut, and asking counts as a miss.
+    retry: Option<Instant>,
+    failed: bool,
+}
+
+impl Tint {
+    fn due(&mut self, now: Instant) {
+        self.since = Some(now);
+    }
+
+    /// The screen held still for long enough. Asked every beat, so cheap.
+    fn ready(&self) -> bool {
+        let now = Instant::now();
+        !self.failed
+            && self.since.is_some_and(|at| now - at >= colour::STILL)
+            && !self.retry.is_some_and(|at| now < at)
+    }
+
+    /// The gate was shut; it is asked rarely, as every miss slows the stream.
+    fn shut(&mut self) {
+        self.retry = Some(Instant::now() + colour::RETRY);
+    }
+
+    fn send(&mut self, picture: &Picture, config: EncoderConfig, start: Instant, sink: &VideoSink) {
+        self.since = None;
+        // Scaled pictures have no more colour to give.
+        let (width, height) = (picture.width, picture.height);
+        if (width, height) != (config.width as usize, config.height as usize) || width % 2 != 0 {
+            return;
+        }
+        let made = match &mut self.encoder {
+            Some(encoder) => encoder.encode(picture),
+            None => ColourEncoder::new(width, height, config.fps)
+                .and_then(|encoder| self.encoder.insert(encoder).encode(picture)),
+        };
+        match made {
+            Ok(data) => sink(VideoEvent::Colour(EncodedFrame {
+                codec: Codec::H264,
+                keyframe: true,
+                data,
+                capture_us: start.elapsed().as_micros() as u64,
+            })),
+            Err(error) => {
+                eprintln!("[remote] colour picture failed: {error}");
+                self.failed = true;
+            }
+        }
     }
 }
 
@@ -321,6 +378,8 @@ pub fn run<G: Grabber>(
     let mut next = started;
     // A change seen while the gate was shut still has to be shown later.
     let mut pending = false;
+    // Whether the last picture sent still lacks its full colour.
+    let mut tint = Tint::default();
     while !controls.stopped() {
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
         let begun = Instant::now();
@@ -333,6 +392,13 @@ pub fn run<G: Grabber>(
         pending |= grabber.grab(&mut picture, wait)?;
         let keyframe = controls.keyframe_due();
         if picture.pixels.is_empty() || !(pending || keyframe) {
+            if config.colour && tint.ready() {
+                if gate() {
+                    tint.send(&picture, config, started, sink);
+                } else {
+                    tint.shut();
+                }
+            }
             next = begun + interval;
             continue;
         }
@@ -357,6 +423,7 @@ pub fn run<G: Grabber>(
         let stream = encoder.encode(&yuv).map_err(|e| e.to_string())?;
         let data = stream.to_vec();
         if !data.is_empty() {
+            tint.due(Instant::now());
             sink(VideoEvent::Frame(EncodedFrame {
                 codec: Codec::H264,
                 keyframe: matches!(stream.frame_type(), FrameType::IDR),
@@ -431,6 +498,7 @@ mod tests {
             height: 180,
             fps: 120,
             bitrate_kbps: 2000,
+            colour: false,
         };
         let sink: VideoSink = Arc::new(move |event| {
             let _ = tx.send(event);
@@ -439,7 +507,7 @@ mod tests {
         let next = || match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             VideoEvent::Frame(frame) => frame,
             VideoEvent::Stopped(error) => panic!("{error}"),
-            VideoEvent::Size(..) | VideoEvent::Behind => unreachable!(),
+            VideoEvent::Colour(_) | VideoEvent::Size(..) | VideoEvent::Behind => unreachable!(),
         };
         let first = next();
         assert!(first.keyframe);
@@ -471,6 +539,7 @@ mod tests {
             // A beat of a second, which would show if it were waited for.
             fps: 1,
             bitrate_kbps: 2000,
+            colour: false,
         };
         let sink: VideoSink = Arc::new(move |event| {
             let _ = tx.send(event);
@@ -494,6 +563,64 @@ mod tests {
     }
 
     #[test]
+    fn a_still_screen_gets_its_colour_once() {
+        /// Changes for the first half second only.
+        struct Stops(Instant);
+        impl Grabber for Stops {
+            fn grab(&mut self, picture: &mut Picture, wait: Duration) -> Result<bool, String> {
+                if self.0.elapsed() < Duration::from_millis(500) {
+                    *picture = solid(320, 180, [self.0.elapsed().as_millis() as u8, 80, 160]);
+                    std::thread::sleep(Duration::from_millis(5));
+                    return Ok(true);
+                }
+                std::thread::sleep(wait);
+                Ok(false)
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let config = EncoderConfig {
+            codec: Codec::H264,
+            width: 320,
+            height: 180,
+            fps: 60,
+            bitrate_kbps: 2000,
+            colour: true,
+        };
+        let sink: VideoSink = Arc::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let _video = start(
+            || Ok(Stops(Instant::now())),
+            config,
+            Arc::new(|| true),
+            sink,
+        )
+        .unwrap();
+        // Nothing but pictures while it moves; then one colour, a while after
+        // the last picture.
+        let (mut last, mut tinted) = (Instant::now(), None);
+        while tinted.is_none() {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                VideoEvent::Frame(_) => last = Instant::now(),
+                VideoEvent::Colour(frame) => tinted = Some((frame, last.elapsed())),
+                _ => unreachable!(),
+            }
+        }
+        let (frame, waited) = tinted.unwrap();
+        assert!(frame.keyframe && frame.data.starts_with(&[0, 0, 0, 1, 0x67]));
+        assert!(
+            waited >= colour::STILL - Duration::from_millis(30),
+            "{waited:?}"
+        );
+        // Once per still screen.
+        let more = rx.recv_timeout(Duration::from_millis(800));
+        assert!(
+            more.is_err(),
+            "another picture of a screen that holds still"
+        );
+    }
+
+    #[test]
     fn threads_share_a_picture_and_large_screens_are_shrunk() {
         let config = |codec, width, height| EncoderConfig {
             codec,
@@ -501,6 +628,7 @@ mod tests {
             height,
             fps: 60,
             bitrate_kbps: 2000,
+            colour: false,
         };
         for (codec, from, to) in [
             (Codec::H264, (5120, 2880), (3840, 2160)),
@@ -533,6 +661,7 @@ mod tests {
             height: height as u32,
             fps: 60,
             bitrate_kbps: 20_000,
+            colour: false,
         })
         .unwrap();
         let mut picture = solid(width, height, [200, 80, 160]);
@@ -563,6 +692,7 @@ mod tests {
             height: 180,
             fps: 60,
             bitrate_kbps: 2000,
+            colour: false,
         };
         let sink: VideoSink = Arc::new(move |event| {
             let _ = tx.send(event);

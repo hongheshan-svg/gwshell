@@ -756,6 +756,7 @@ mod service {
                 max_bitrate_kbps: 10_000,
                 max_edge: 0,
                 hevc: false,
+                colour: false,
             };
             write_message(&mut session.control_tx, &start)
                 .await

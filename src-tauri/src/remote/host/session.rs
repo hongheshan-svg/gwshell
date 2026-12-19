@@ -56,6 +56,13 @@ fn fit(display: &Display, max_edge: u32) -> (u32, u32) {
     (even(display.width), even(display.height))
 }
 
+/// Whether a display's picture can come with its full colour: it has to be
+/// sent at its own size, and small enough for H.264 to hold it twice as high.
+fn fits_colour(display: &Display, (width, height): (u32, u32)) -> bool {
+    (width, height) == (display.width, display.height)
+        && u64::from(width) * u64::from(height) * 2 <= 3840 * 2160
+}
+
 /// How one view's pictures get along on their way to the network.
 #[derive(Default)]
 struct Flow {
@@ -130,12 +137,17 @@ fn watch_cursor(platform: &dyn Platform, changes: &mpsc::Sender<Cursor>) {
 }
 
 /// Report when the screen is locked or unlocked.
-fn watch_lock(platform: &dyn Platform, replies: &mpsc::UnboundedSender<Control>) {
+fn watch_lock(
+    platform: &dyn Platform,
+    replies: &mpsc::UnboundedSender<Control>,
+    locked: &AtomicBool,
+) {
     let mut last = None;
     while !replies.is_closed() {
         let Some(on) = platform.locked() else { return };
         if last != Some(on) {
             last = Some(on);
+            locked.store(on, Ordering::Release);
             let _ = replies.send(Control::Locked { on });
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -221,7 +233,7 @@ fn worker(
                 });
                 let events = events.clone();
                 let sink = Arc::new(move |event| {
-                    let is_frame = matches!(event, VideoEvent::Frame(_));
+                    let is_frame = matches!(event, VideoEvent::Frame(_) | VideoEvent::Colour(_));
                     if is_frame {
                         flow.in_flight.fetch_add(1, Ordering::AcqRel);
                     }
@@ -556,11 +568,16 @@ pub async fn run(
     let displays = tokio::task::spawn_blocking(move || {
         // Finding out about HEVC may take a trial run of the encoder.
         let displays = listing.displays()?;
-        Ok::<_, String>((displays, listing.supports_hevc(), wake::own_addresses()))
+        Ok::<_, String>((
+            displays,
+            listing.supports_hevc(),
+            listing.supports_colour(),
+            wake::own_addresses(),
+        ))
     })
     .await
     .map_err(|e| e.to_string())?;
-    let (mut displays, hevc_available, wake) = match displays {
+    let (mut displays, hevc_available, colour_available, wake) = match displays {
         Ok(found) => found,
         Err(message) => {
             let notice = Control::Error {
@@ -581,6 +598,8 @@ pub async fn run(
         unattended: super::UNATTENDED.load(Ordering::Acquire),
         shell: rights.shell,
         notes: notes.is_some(),
+        apps: rights.apps,
+        colour: colour_available,
         watching: watch,
     };
     write_message(&mut control_tx, &listing).await?;
@@ -598,9 +617,11 @@ pub async fn run(
         .spawn(move || watch_cursor(&*pointer, &cursor_tx))
         .map_err(|e| e.to_string())?;
     let (screen, changes) = (platform.clone(), reply_tx.clone());
+    let slots = Slots::default();
+    let locked = slots.locked.clone();
     std::thread::Builder::new()
         .name("remote-lock".into())
-        .spawn(move || watch_lock(&*screen, &changes))
+        .spawn(move || watch_lock(&*screen, &changes, &locked))
         .map_err(|e| e.to_string())?;
     let (screen, changes) = (platform.clone(), reply_tx.clone());
     let shown: Vec<u32> = displays.iter().map(|d| d.id).collect();
@@ -637,7 +658,6 @@ pub async fn run(
     });
 
     let inbox = clipboard.as_ref().map(ClipboardSync::inbox);
-    let slots = Slots::default();
     let transfers = tokio::spawn(bulk::serve(
         connection.clone(),
         rights,
@@ -662,7 +682,7 @@ pub async fn run(
                     active = Instant::now();
                 }
                 match message {
-                    Control::StartVideo { view, display, max_fps, max_bitrate_kbps, max_edge, hevc } => {
+                    Control::StartVideo { view, display, max_fps, max_bitrate_kbps, max_edge, hevc, colour } => {
                         let Some(target) = displays.iter().find(|d| d.id == display && view < MAX_VIEWS) else {
                             let notice = Control::Error { message: "unknown display".into() };
                             if let Err(e) = write_message(&mut control_tx, &notice).await {
@@ -678,6 +698,7 @@ pub async fn run(
                             height,
                             fps: max_fps.clamp(1, 240),
                             bitrate_kbps: ceiling,
+                            colour: colour && colour_available && fits_colour(target, (width, height)) && !(hevc && hevc_available),
                         };
                         let flow = Arc::new(Flow::default());
                         // Kept if it exists: its numbering goes on.
@@ -776,9 +797,33 @@ pub async fn run(
                         capture_us,
                         width: width as u16,
                         height: height as u16,
+                        colour: false,
                     };
                     target.sequence = target.sequence.wrapping_add(1);
                     if target.frames.send((header, data, flow)).is_err() {
+                        break Err("the video stream closed".into());
+                    }
+                }
+                Some(Output { view, flow, config, event: VideoEvent::Colour(frame) }) => {
+                    let target = views
+                        .get_mut(&view)
+                        .filter(|t| Arc::ptr_eq(&flow, &t.flow) && t.sequence > 0);
+                    let Some(target) = target else {
+                        flow.in_flight.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    };
+                    // Made right after the last picture sent, so it belongs to it.
+                    let header = VideoHeader {
+                        view,
+                        codec: frame.codec,
+                        keyframe: true,
+                        sequence: target.sequence.wrapping_sub(1),
+                        capture_us: frame.capture_us,
+                        width: config.width as u16,
+                        height: config.height as u16,
+                        colour: true,
+                    };
+                    if target.frames.send((header, frame.data, flow)).is_err() {
                         break Err("the video stream closed".into());
                     }
                 }
@@ -1008,6 +1053,96 @@ mod tests {
         }
     }
 
+    /// A full HD screen that can send its colour. Notes what colour it was
+    /// asked for.
+    struct Tinted(Arc<Mutex<Vec<bool>>>);
+    impl Platform for Tinted {
+        fn supports_colour(&self) -> bool {
+            true
+        }
+        fn displays(&self) -> Result<Vec<Display>, String> {
+            Ok(vec![Display {
+                id: 7,
+                name: "Main".into(),
+                width: 1920,
+                height: 1080,
+                primary: true,
+            }])
+        }
+        fn start_video(
+            &self,
+            _display: u32,
+            config: EncoderConfig,
+            _gate: super::super::Gate,
+            sink: super::super::VideoSink,
+        ) -> Result<Box<dyn VideoStream>, String> {
+            self.0.lock().push(config.colour);
+            sink(frame(true));
+            sink(frame(false));
+            if config.colour {
+                sink(VideoEvent::Colour(EncodedFrame {
+                    codec: Codec::H264,
+                    data: vec![7; 50],
+                    keyframe: true,
+                    capture_us: 9,
+                }));
+            }
+            sink(frame(false));
+            Ok(Box::new(FakeVideo {
+                sink,
+                bitrates: Arc::default(),
+            }))
+        }
+        fn input(&self, display: u32) -> Result<Box<dyn InputSink>, String> {
+            FakePlatform::default().input(display)
+        }
+    }
+
+    #[tokio::test]
+    async fn colour_names_the_picture_it_belongs_to_and_is_only_made_when_asked() {
+        let (mut controller, host, _endpoints) = connected_pair().await;
+        let asked = Arc::new(Mutex::new(vec![]));
+        tokio::spawn(run(
+            host,
+            Arc::new(Tinted(asked.clone())),
+            None,
+            Rights::default(),
+            Desk::default(),
+        ));
+        let listing: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
+            .await
+            .unwrap();
+        assert!(matches!(listing, Control::Displays { colour: true, .. }));
+        let start = |max_edge, colour| Control::StartVideo {
+            view: 0,
+            display: 7,
+            max_fps: 60,
+            max_bitrate_kbps: 20_000,
+            max_edge,
+            hevc: false,
+            colour,
+        };
+        for (max_edge, colour, made) in [(0, true, true), (1280, true, false), (0, false, false)] {
+            let message = start(max_edge, colour);
+            write_message(&mut controller.control_tx, &message)
+                .await
+                .unwrap();
+            let mut seen = vec![];
+            while seen.len() < 3 + usize::from(made) {
+                let frame = receive_frame(&controller.connection).await.unwrap();
+                seen.push(VideoHeader::decode(&frame).unwrap());
+            }
+            let colours: Vec<_> = seen.iter().filter(|h| h.colour).collect();
+            assert_eq!(colours.len(), usize::from(made));
+            if let Some(tint) = colours.first() {
+                // After pictures 0 and 1, so it is of picture 1.
+                assert_eq!((tint.sequence, tint.keyframe), (1, true));
+                assert_eq!((tint.width, tint.height), (1920, 1080));
+            }
+            assert_eq!(asked.lock().last(), Some(&made));
+        }
+    }
+
     /// Makes pictures as large as the bitrate allows, 60 times a second.
     struct Movie;
     struct MovieVideo(Arc<AtomicU32>);
@@ -1132,6 +1267,7 @@ mod tests {
             max_bitrate_kbps: std::env::var("KBPS").map_or(20_000, |v| v.parse().unwrap()),
             max_edge: 0,
             hevc: true,
+            colour: false,
         };
         write_message(&mut controller.control_tx, &start)
             .await
@@ -1306,6 +1442,7 @@ mod tests {
             max_bitrate_kbps: 1000,
             max_edge: 0,
             hevc: true,
+            colour: false,
         };
         let key = Control::Key {
             code: "KeyV".into(),
@@ -1394,6 +1531,7 @@ mod tests {
         let rights = Rights {
             files: true,
             shell: false,
+            ..Default::default()
         };
         tokio::spawn(run(host, platform, None, rights, desk));
         offer.send(vec![file]).unwrap();
@@ -1453,6 +1591,7 @@ mod tests {
             max_bitrate_kbps: 20_000,
             max_edge: 1920,
             hevc: true,
+            colour: false,
         };
         write_message(&mut controller.control_tx, &start)
             .await
@@ -1536,6 +1675,7 @@ mod tests {
             max_bitrate_kbps: 20_000,
             max_edge,
             hevc: true,
+            colour: false,
         };
         let aim = |view| Control::MouseMove {
             view,

@@ -30,6 +30,10 @@ pub enum Cursor {
 
 pub const ALPN: &[u8] = b"gwshell/remote/1";
 
+/// Asking a host to wake a computer in its network. A protocol of its own, so
+/// that a host without it refuses before it starts or disturbs any session.
+pub const WAKE_ALPN: &[u8] = b"gwshell/wake/1";
+
 /// Before authentication a peer is a stranger: give it no room to allocate.
 pub const MAX_HANDSHAKE_LEN: usize = 4 * 1024;
 /// Large enough for a clipboard image.
@@ -157,6 +161,10 @@ pub enum Control {
         /// Long-edge cap in pixels; 0 keeps the native resolution.
         max_edge: u32,
         hevc: bool,
+        /// Also send the full-resolution colour of a picture that holds
+        /// still. Only asked for after the host announced it.
+        #[serde(default)]
+        colour: bool,
     },
     StopVideo {
         view: u8,
@@ -270,6 +278,12 @@ pub enum Control {
         /// Drawing on the screens is possible.
         #[serde(default)]
         notes: bool,
+        /// Programs can be listed and started.
+        #[serde(default)]
+        apps: bool,
+        /// Pictures that hold still can come with their full colour.
+        #[serde(default)]
+        colour: bool,
         /// This session can only look.
         #[serde(default)]
         watching: bool,
@@ -383,17 +397,24 @@ pub struct VideoHeader {
     pub capture_us: u64,
     pub width: u16,
     pub height: u16,
+    /// The colour of the picture with this `sequence`, not a picture of its
+    /// own: its luma holds U on top of V, so it is twice as high as `height`.
+    pub colour: bool,
 }
 
 /// Pictures shown at the same time. Each takes a capture and an encoder.
 pub const MAX_VIEWS: u8 = 8;
+
+/// Top bit of the first byte: an older viewer would not know the codec, but
+/// it never asks for these.
+const COLOUR_MARK: u8 = 0x80;
 
 impl VideoHeader {
     pub const LEN: usize = 18;
 
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut out = [0; Self::LEN];
-        out[0] = self.codec as u8;
+        out[0] = self.codec as u8 | (self.colour as u8) << 7;
         out[1] = self.keyframe as u8 | self.view << 1;
         out[2..6].copy_from_slice(&self.sequence.to_be_bytes());
         out[6..14].copy_from_slice(&self.capture_us.to_be_bytes());
@@ -409,7 +430,8 @@ impl VideoHeader {
             .ok_or("video header truncated")?;
         Ok(Self {
             view: b[1] >> 1,
-            codec: match b[0] {
+            colour: b[0] & COLOUR_MARK != 0,
+            codec: match b[0] & !COLOUR_MARK {
                 1 => Codec::H264,
                 2 => Codec::Hevc,
                 other => return Err(format!("unknown video codec {other}")),
@@ -460,8 +482,17 @@ mod tests {
             capture_us: 1 << 40,
             width: 3840,
             height: 2160,
+            colour: false,
         };
         assert_eq!(VideoHeader::decode(&header.encode()).unwrap(), header);
+        let colour = VideoHeader {
+            colour: true,
+            keyframe: true,
+            ..header
+        };
+        let bytes = colour.encode();
+        assert_eq!(bytes[0], 0x82, "HEVC with the colour mark");
+        assert_eq!(VideoHeader::decode(&bytes).unwrap(), colour);
     }
 
     #[test]

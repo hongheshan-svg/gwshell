@@ -26,6 +26,8 @@ struct Seat {
     /// Controls the computer, so the picture is made to suit it.
     leads: bool,
     hevc: bool,
+    /// Wants the colour pictures, too.
+    colour: bool,
     gate: Gate,
     sink: VideoSink,
     /// Nothing before the next keyframe can be decoded.
@@ -60,6 +62,13 @@ impl Audience {
                 self.ended.store(round, Ordering::Release);
                 for seat in seats.iter() {
                     (seat.sink)(VideoEvent::Stopped(reason.clone()));
+                }
+                return;
+            }
+            VideoEvent::Colour(frame) => {
+                // Only for those that can use it, and that have its picture.
+                for seat in seats.iter().filter(|s| s.colour && !s.waiting) {
+                    (seat.sink)(VideoEvent::Colour(frame.clone()));
                 }
                 return;
             }
@@ -236,6 +245,7 @@ impl Platform for Shared {
                 id,
                 leads: self.leads,
                 hevc: config.codec == Codec::Hevc,
+                colour: config.colour,
                 gate,
                 sink: sink.clone(),
                 waiting: true,
@@ -247,6 +257,8 @@ impl Platform for Shared {
                 wanted.codec = Codec::H264;
             }
             wanted = wanted.within_limits();
+            // Made once for all that want it.
+            wanted.colour = seats.iter().any(|s| s.colour);
             let restart = !running || wanted != source.config;
             let size = || VideoEvent::Size(wanted.width, wanted.height);
             if restart {
@@ -312,6 +324,9 @@ impl Platform for Shared {
     }
     fn supports_hevc(&self) -> bool {
         self.platform.supports_hevc()
+    }
+    fn supports_colour(&self) -> bool {
+        self.platform.supports_colour()
     }
     fn area(&self, display: u32) -> Result<DisplayArea, String> {
         self.platform.area(display)
@@ -498,6 +513,7 @@ mod tests {
                 seen.lock().push_str(&match event {
                     VideoEvent::Frame(f) if f.keyframe => "K".into(),
                     VideoEvent::Frame(_) => "d".into(),
+                    VideoEvent::Colour(_) => "c".into(),
                     VideoEvent::Size(width, _) => format!("[{width}]"),
                     VideoEvent::Behind => "?".into(),
                     VideoEvent::Stopped(_) => "!".into(),
@@ -517,6 +533,7 @@ mod tests {
             height: 1,
             fps: 60,
             bitrate_kbps: 1000,
+            colour: false,
         }
     }
 
@@ -554,6 +571,49 @@ mod tests {
         drop(second);
         assert!(fake.running.lock().is_empty());
         assert!(guest.input(1).is_ok() && lead.input(1).is_err());
+    }
+
+    #[test]
+    fn only_those_who_asked_get_the_colour() {
+        let fake = Arc::new(Fake::default());
+        let screens = Screens::default();
+        let lead = screens.open(fake.clone(), true);
+        let guest = screens.open(fake.clone(), false);
+        let (ann, bob) = (Viewer::new(), Viewer::new());
+        let colour = |on| EncoderConfig {
+            colour: on,
+            ..config(Codec::H264, 100)
+        };
+        let _first = ann.join(&lead, colour(false)).unwrap();
+        fake.show(true);
+        let sink = fake.running.lock()[0].2.clone();
+        let tint = || {
+            sink(VideoEvent::Colour(EncodedFrame {
+                codec: Codec::H264,
+                data: vec![],
+                keyframe: true,
+                capture_us: 0,
+            }))
+        };
+        tint();
+        assert_eq!(ann.saw(), "[100]K", "nobody asked yet");
+        // The stream starts over, now with the colour.
+        let _second = bob.join(&guest, colour(true)).unwrap();
+        assert!(fake.config().colour);
+        let sink = fake.running.lock()[0].2.clone();
+        sink(VideoEvent::Frame(EncodedFrame {
+            codec: Codec::H264,
+            data: vec![],
+            keyframe: true,
+            capture_us: 0,
+        }));
+        sink(VideoEvent::Colour(EncodedFrame {
+            codec: Codec::H264,
+            data: vec![],
+            keyframe: true,
+            capture_us: 0,
+        }));
+        assert_eq!((ann.saw(), bob.saw()), ("[100]K".into(), "[100]Kc".into()));
     }
 
     #[test]

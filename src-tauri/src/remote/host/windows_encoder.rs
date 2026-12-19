@@ -594,6 +594,7 @@ pub fn supports_hevc() -> bool {
         height: 1080,
         fps: 60,
         bitrate_kbps: 10_000,
+        colour: false,
     };
     let source = Source {
         width: 1920,
@@ -633,6 +634,7 @@ mod tests {
                 height,
                 fps: 144,
                 bitrate_kbps: 40_000,
+                colour: false,
             };
             let (tx, rx) = mpsc::channel();
             let device = default_device().unwrap();

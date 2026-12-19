@@ -345,6 +345,7 @@ mod tests {
                 height,
                 fps: 60,
                 bitrate_kbps: 20_000,
+                colour: false,
             },
             move |frame| tx.send((frame, Instant::now())).unwrap(),
         )
@@ -407,6 +408,7 @@ mod tests {
                 height,
                 fps: 60,
                 bitrate_kbps: 20_000,
+                colour: false,
             };
             let mut encoder = Encoder::new(config, move |f| tx.send(f).unwrap()).unwrap();
             let mut file = Vec::new();
@@ -424,6 +426,7 @@ mod tests {
                     capture_us: frame.capture_us,
                     width: width as u16,
                     height: height as u16,
+                    colour: false,
                 };
                 let len = (VideoHeader::LEN + frame.data.len()) as u32;
                 file.extend_from_slice(&len.to_be_bytes());

@@ -1,3 +1,4 @@
+use crate::remote::apps::App;
 use crate::remote::bulk::{self, Conflict, Listing};
 use crate::remote::host::{self, Permissions};
 use crate::remote::log::{self, Visit};
@@ -191,6 +192,25 @@ pub async fn remote_file_list(
     state.remote.list_files(&tab_id, path).await
 }
 
+/// The programs installed on the host.
+#[tauri::command]
+pub async fn remote_apps_list(
+    tab_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<App>, String> {
+    state.remote.list_apps(&tab_id).await
+}
+
+/// Start one of them, by the id the list gave.
+#[tauri::command]
+pub async fn remote_apps_start(
+    tab_id: String,
+    id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.remote.start_app(&tab_id, id).await
+}
+
 /// Bytes done, and all of them if known.
 type Progress = Channel<(u64, Option<u64>)>;
 
@@ -321,6 +341,20 @@ pub async fn remote_wake(addresses: Vec<String>) -> Result<(), String> {
     tokio::task::spawn_blocking(move || crate::remote::wake::wake(&addresses))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Ask the user's other saved computers to wake one in their own network.
+/// How many of them sent the packets.
+#[tauri::command]
+pub async fn remote_wake_helpers(
+    addresses: Vec<String>,
+    session_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    state
+        .remote
+        .wake_through_helpers(state.inner(), &session_id, addresses)
+        .await
 }
 
 #[tauri::command]

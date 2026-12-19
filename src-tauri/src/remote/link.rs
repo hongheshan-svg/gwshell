@@ -477,6 +477,7 @@ pub mod tests {
             capture_us: 2,
             width: 64,
             height: 48,
+            colour: false,
         };
         let payload = vec![7u8; 300_000];
         let (sent, frame) = tokio::join!(
@@ -570,6 +571,7 @@ pub mod tests {
                         capture_us: base.elapsed().as_micros() as u64,
                         width: 3840,
                         height: 2160,
+                        colour: false,
                     };
                     drop(
                         send_frame(&connection, &header, &vec![7; len])
@@ -678,6 +680,7 @@ pub mod tests {
                         capture_us: base.elapsed().as_micros() as u64,
                         width: 1920,
                         height: 1080,
+                        colour: false,
                     };
                     drop(
                         send_frame(&connection, &header, &vec![7; len])

@@ -4,13 +4,13 @@
 use super::clipboard::{Clip, ClipboardInbox, Image};
 use super::link;
 use super::protocol::{read_message, write_message, ClipboardFile};
-use super::{terminal, tunnel};
+use super::{apps, terminal, tunnel};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -33,6 +33,9 @@ pub struct Rights {
     pub files: bool,
     /// Terminals and forwarded ports.
     pub shell: bool,
+    /// Programs may be started. Not a right of its own to grant: the one
+    /// controlling could click them anyway.
+    pub apps: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +105,12 @@ enum Request {
     },
     /// A private folder for files on their way to the clipboard.
     MakeTempDir,
+    /// The programs that can be started.
+    Apps,
+    /// Start one of them, by the id `Apps` gave.
+    StartApp {
+        id: String,
+    },
     /// From `Ready` on, the stream is the connection to that port.
     Connect {
         host: String,
@@ -135,6 +144,9 @@ enum Reply {
     },
     Done {
         path: String,
+    },
+    Apps {
+        apps: Vec<apps::App>,
     },
     Failed {
         message: String,
@@ -509,19 +521,26 @@ pub fn describe_offer(paths: Vec<PathBuf>) -> Vec<Entry> {
 /// Room for what the peer has open at a time. Terminals and ports stay open for
 /// long, so there is room for many.
 #[derive(Clone)]
-pub struct Slots(Arc<Semaphore>);
+pub struct Slots {
+    permits: Arc<Semaphore>,
+    /// Whether the host's screen is locked: nobody may start programs then.
+    pub locked: Arc<AtomicBool>,
+}
 
 impl Slots {
     const COUNT: usize = 128;
 
     pub fn in_use(&self) -> bool {
-        self.0.available_permits() < Self::COUNT
+        self.permits.available_permits() < Self::COUNT
     }
 }
 
 impl Default for Slots {
     fn default() -> Self {
-        Self(Arc::new(Semaphore::new(Self::COUNT)))
+        Self {
+            permits: Arc::new(Semaphore::new(Self::COUNT)),
+            locked: Arc::default(),
+        }
     }
 }
 
@@ -533,14 +552,15 @@ pub async fn serve(
     slots: Slots,
 ) {
     while let Ok((mut tx, mut rx)) = connection.accept_bi().await {
-        let Ok(slot) = slots.0.clone().acquire_owned().await else {
+        let Ok(slot) = slots.permits.clone().acquire_owned().await else {
             return;
         };
         let clipboard = clipboard.clone();
         let connection = connection.clone();
+        let locked = slots.locked.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let work = answer(&connection, &mut tx, &mut rx, rights, clipboard);
+            let work = answer(&connection, &mut tx, &mut rx, rights, &locked, clipboard);
             let result = tokio::select! {
                 result = work => result,
                 _ = connection.closed() => return,
@@ -575,6 +595,7 @@ async fn answer(
     tx: &mut SendStream,
     rx: &mut RecvStream,
     rights: Rights,
+    locked: &AtomicBool,
     clipboard: Option<ClipboardInbox>,
 ) -> Result<(), String> {
     let request: Request = idle(read_message(rx, MAX_REQUEST_LEN)).await?;
@@ -585,10 +606,30 @@ async fn answer(
             return Err(SHELL_DISABLED.into());
         }
         Request::Connect { .. } | Request::Terminal { .. } => {}
+        Request::Apps | Request::StartApp { .. } if !rights.apps => {
+            return Err(apps::APPS_DISABLED.into());
+        }
+        Request::Apps | Request::StartApp { .. } if locked.load(Ordering::Acquire) => {
+            return Err(apps::APPS_LOCKED.into());
+        }
+        Request::Apps | Request::StartApp { .. } => {}
         _ if !rights.files => return Err(FILES_DISABLED.into()),
         _ => {}
     }
     match request {
+        Request::Apps => {
+            let apps = tokio::task::spawn_blocking(apps::list)
+                .await
+                .map_err(|e| e.to_string())?;
+            idle(write_message(tx, &Reply::Apps { apps })).await
+        }
+        Request::StartApp { id } => {
+            let started = id.clone();
+            tokio::task::spawn_blocking(move || apps::start(&id))
+                .await
+                .map_err(|e| e.to_string())??;
+            idle(write_message(tx, &Reply::Done { path: started })).await
+        }
         Request::Connect { host, port } => {
             let stream = tunnel::dial(&host, port).await?;
             idle(write_message(tx, &Reply::ready(0))).await?;
@@ -791,6 +832,21 @@ pub async fn answer_terminal(
         Ok(opened) => attend(opened, tx, rx).await,
         Err(message) => idle(write_message(tx, &Reply::Failed { message })).await,
     }
+}
+
+/// The programs the host offers to start.
+pub async fn list_apps(connection: &Connection) -> Result<Vec<apps::App>, String> {
+    let (_tx, mut rx) = open(connection, &Request::Apps).await?;
+    match reply(&mut rx).await? {
+        Reply::Apps { apps } => Ok(apps),
+        _ => Err("unexpected reply".into()),
+    }
+}
+
+pub async fn start_app(connection: &Connection, id: String) -> Result<(), String> {
+    simple(connection, &Request::StartApp { id })
+        .await
+        .map(|_| ())
 }
 
 pub async fn send_image(connection: &Connection, image: Image) -> Result<(), String> {
@@ -1254,7 +1310,49 @@ mod tests {
     const FILES: Rights = Rights {
         files: true,
         shell: false,
+        apps: false,
     };
+
+    #[tokio::test]
+    async fn programs_are_listed_and_started_only_where_allowed() {
+        let (controller, host, _endpoints) = connected_pair().await;
+        let slots = Slots::default();
+        let rights = Rights {
+            apps: true,
+            ..Default::default()
+        };
+        tokio::spawn(serve(host.connection.clone(), rights, None, slots.clone()));
+        let listed = list_apps(&controller.connection).await.unwrap();
+        // The host never starts what it did not list, whatever is asked.
+        for id in ["", "/bin/sh", "../x", "0123456789abcdef01234567"] {
+            let error = start_app(&controller.connection, id.into()).await;
+            assert_eq!(error, Err(apps::APP_UNKNOWN.to_string()), "{id}");
+        }
+        assert!(listed.iter().all(|app| app.id != "/bin/sh"));
+        // Nothing is started while the screen is locked.
+        slots.locked.store(true, Ordering::Release);
+        let error = list_apps(&controller.connection).await.unwrap_err();
+        assert_eq!(error, apps::APPS_LOCKED);
+        let id = listed.first().map_or("x".to_string(), |app| app.id.clone());
+        let error = start_app(&controller.connection, id).await.unwrap_err();
+        assert_eq!(error, apps::APPS_LOCKED);
+    }
+
+    #[tokio::test]
+    async fn someone_without_the_right_cannot_list_or_start_programs() {
+        // Watchers, and the unattended service, serve with no rights at all.
+        let (controller, host, _endpoints) = connected_pair().await;
+        tokio::spawn(serve(
+            host.connection.clone(),
+            Rights::default(),
+            None,
+            Slots::default(),
+        ));
+        let error = list_apps(&controller.connection).await.unwrap_err();
+        assert_eq!(error, apps::APPS_DISABLED);
+        let error = start_app(&controller.connection, "x".into()).await;
+        assert_eq!(error, Err(apps::APPS_DISABLED.to_string()));
+    }
 
     #[tokio::test]
     async fn files_go_both_ways_without_replacing_anything() {

@@ -19,7 +19,9 @@ import {
 import { History } from './history';
 import { Recording, saveScreenshot, type Pointer } from './recording';
 import { Transfers } from './transfers';
+import { readyToStart, takeWish } from './apps';
 import { CONTROLLING, Outbox } from './outbox';
+import { colourAvailable } from './colour';
 import { RemotePicture, supportsHevc } from './picture';
 import type { ViewSetup, ViewWindow } from './windows';
 import {
@@ -93,10 +95,14 @@ export interface RemoteState {
   unlockSaved: boolean;
   /** The host can show drawings on its screens. */
   notes: boolean;
+  /** The host can send the full colour of pictures that hold still. */
+  colour: boolean;
   /** Displays shown in windows of their own. */
   windows: ViewWindow[];
   /** The host allows terminals and forwarded ports. */
   shell: boolean;
+  /** The host can list and start its programs. */
+  apps: boolean;
   /** Through a relay server, which is slower; null until known. */
   relayed: boolean | null;
   /** Share of the host's packets that get lost, in percent. */
@@ -108,6 +114,8 @@ export interface RemoteState {
   slowEdge: number | null;
   /** The computer was told to wake up, and we wait for it. */
   waking: boolean;
+  /** Where the wake-up signal went; `helpers` is null while others are asked. */
+  wakeSent: { local: boolean; helpers: number | null } | null;
   /** When the recording began, by `performance.now()`. */
   recording: number | null;
   /** A screenshot or recording that was just made. */
@@ -122,7 +130,9 @@ type HostEvent =
       wake?: string[];
       unattended?: boolean;
       shell?: boolean;
+      apps?: boolean;
       notes?: boolean;
+      colour?: boolean;
       watching?: boolean;
     }
   | { t: 'asking' }
@@ -188,7 +198,9 @@ export class RemoteSession {
     viewOnly: false,
     watching: false,
     shell: false,
+    apps: false,
     notes: false,
+    colour: false,
     windows: [],
     locked: false,
     unlocking: null,
@@ -199,6 +211,7 @@ export class RemoteSession {
     powerPlan: undefined,
     slowEdge: null,
     waking: false,
+    wakeSent: null,
     recording: null,
     saved: null,
   };
@@ -241,6 +254,8 @@ export class RemoteSession {
   /** Pings sent since the last answer. */
   private unanswered = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A program to start once, as soon as this session is up. */
+  private wish: string | null;
 
   constructor(
     private readonly tabId: string,
@@ -248,6 +263,7 @@ export class RemoteSession {
     private readonly onConnected: (connected: boolean) => void,
   ) {
     this.outbox = new Outbox(tabId);
+    this.wish = takeWish(tabId);
     this.history = new History(`gwshell-remote-transfers-${sessionId}`);
     this.transfers = new Transfers(
       tabId,
@@ -288,7 +304,22 @@ export class RemoteSession {
 
   /** Wake the computer up, then keep trying to connect until it is there. */
   async wake() {
-    await invoke('remote_wake', { addresses: this.wakeAddresses() });
+    const addresses = this.wakeAddresses();
+    const local = invoke('remote_wake', { addresses }).then(
+      () => true,
+      (error: unknown) => error,
+    );
+    // Other computers of ours in that network may send it too; slower.
+    const helpers = invoke<number>('remote_wake_helpers', {
+      addresses,
+      sessionId: this.sessionId,
+    }).catch(() => 0);
+    const sent = await local;
+    if (sent !== true && (await helpers) === 0) throw sent;
+    this.update({ wakeSent: { local: sent === true, helpers: null } });
+    void helpers.then((count) => {
+      this.update({ wakeSent: { local: sent === true, helpers: count } });
+    });
     this.takingOver = false;
     this.restarting = false;
     this.keepSize = false;
@@ -411,6 +442,20 @@ export class RemoteSession {
     }
   }
 
+  /** Start the program asked for with the connection, once and only once. */
+  private async startWished() {
+    const id = this.wish;
+    if (id === null || !readyToStart(this.state)) return;
+    this.wish = null;
+    try {
+      await invoke('remote_apps_start', { tabId: this.tabId, id });
+    } catch (error) {
+      // Its lock state is not known yet: wait for the next change.
+      if (String(error) === 'apps_locked') this.wish = id;
+      else this.update({ notice: String(error) });
+    }
+  }
+
   /** The host serves us from here on. */
   private begin() {
     this.rtts = { count: 0, sum: 0 };
@@ -435,6 +480,7 @@ export class RemoteSession {
     if (silent) this.send({ t: 'silence', on: true });
     if (prefs.lockAtEnd) this.send({ t: 'lock_at_end', on: true });
     void this.transfers.pump();
+    void this.startWished();
   }
 
   setPrefs(patch: Partial<VideoPrefs>) {
@@ -451,7 +497,7 @@ export class RemoteSession {
       this.send({ t: 'lock_at_end', on: prefs.lockAtEnd });
     }
     const picture = (p: VideoPrefs) =>
-      [p.display, p.fps, p.maxEdge, p.h264Only, bitrateFor(p)].join();
+      [p.display, p.fps, p.maxEdge, p.h264Only, p.trueColour, bitrateFor(p)].join();
     if (picture(prefs) !== picture(before) || slowEdge !== this.state.slowEdge) this.startVideo();
     if (prefs.hostSize !== before.hostSize || prefs.display !== before.display) this.applySize();
     // Which way to go is settled when connecting.
@@ -532,6 +578,7 @@ export class RemoteSession {
       if (this.unlockTimer) clearTimeout(this.unlockTimer);
       this.unlockTimer = null;
       this.update({ unlocking: null });
+      void this.startWished();
       return;
     }
     if (this.wantsToWatch) return;
@@ -746,6 +793,9 @@ export class RemoteSession {
     const maxEdge = this.state.slowEdge ?? prefs.maxEdge;
     this.slow.reset();
     this.picture.restart();
+    // Smaller pictures have no more colour to give.
+    const colour = this.state.colour && prefs.trueColour && maxEdge === 0 && colourAvailable();
+    this.picture.setColour(colour);
     this.send({
       t: 'start_video',
       view: 0,
@@ -754,6 +804,7 @@ export class RemoteSession {
       max_bitrate_kbps: bitrateFor({ maxEdge, bitrateKbps: prefs.bitrateKbps }),
       max_edge: maxEdge,
       hevc: this.hevc && !prefs.h264Only,
+      colour,
     });
   }
 
@@ -790,7 +841,9 @@ export class RemoteSession {
         remoteWindows: event.os === 'windows',
         unattended: event.unattended === true,
         shell: event.shell === true,
+        apps: event.apps === true,
         notes: event.notes === true,
+        colour: event.colour === true,
         watching: event.watching === true,
         // Only now has a reconnection really worked.
         retry: 0,
@@ -799,6 +852,7 @@ export class RemoteSession {
       if (event.wake?.length) localStorage.setItem(this.wakeKey, JSON.stringify(event.wake));
       if (this.state.status === 'asking') this.begin();
       else this.startVideo();
+      void this.startWished();
     } else if (event.t === 'cursor') {
       this.cursor = event.cursor;
       if (this.pointer) this.pointer = { ...this.pointer, cursor: event.cursor };

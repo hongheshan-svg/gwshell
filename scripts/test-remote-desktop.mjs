@@ -39,6 +39,7 @@ assert.deepEqual(
   { ...frame, data: [...frame.data] },
   {
     codec: 'hevc',
+    colour: false,
     keyframe: true,
     sequence: 7,
     captureUs: 2 ** 40,
@@ -296,3 +297,175 @@ assert.equal(retryDelay(0, 'idle', false), null);
 
 const { titleFor } = loadTs('src/lib/remoteDesktop/recording.ts');
 assert.equal(titleFor('PC', new Date(2026, 0, 2, 3, 4, 5)), 'PC 2026-01-02 03.04.05');
+
+// Programs of the remote computer.
+{
+  const apps = loadTs('src/lib/remoteDesktop/apps.ts');
+  const app = (n) => ({ id: `id${n}`, name: `App ${n}` });
+  assert.deepEqual(apps.parseFavourites(null), []);
+  assert.deepEqual(apps.parseFavourites('not json'), []);
+  assert.deepEqual(apps.parseFavourites('{"id":"a"}'), [], 'not a list');
+  const messy = JSON.stringify([
+    app(1),
+    app(1),
+    { id: '', name: 'No id' },
+    { id: 'x', name: '   ' },
+    { id: 'y' },
+    { id: 'z'.repeat(65), name: 'Long id' },
+    { id: 'w', name: 'n'.repeat(81) },
+    null,
+    'text',
+    { ...app(2), extra: 'dropped' },
+  ]);
+  assert.deepEqual(apps.parseFavourites(messy), [app(1), app(2)]);
+  const many = JSON.stringify(Array.from({ length: 100 }, (_, n) => app(n)));
+  assert.equal(apps.parseFavourites(many).length, apps.MAX_FAVOURITES);
+
+  let list = [];
+  list = apps.toggleFavourite(list, app(1));
+  assert.deepEqual(list, [app(1)]);
+  assert.deepEqual(apps.toggleFavourite(list, app(1)), [], 'again removes it');
+  let full = Array.from({ length: apps.MAX_FAVOURITES }, (_, n) => app(n));
+  assert.equal(apps.toggleFavourite(full, app(99)), full, 'a full list stays as it is');
+  assert.equal(apps.toggleFavourite(full, app(3)).length, apps.MAX_FAVOURITES - 1);
+
+  const all = [
+    { id: 'a', name: 'Calculator' },
+    { id: 'b', name: 'Text Editor' },
+    { id: 'c', name: 'Terminal' },
+  ];
+  assert.deepEqual(
+    apps.filterApps(all, '', []).map((a) => a.id),
+    ['a', 'b', 'c'],
+  );
+  assert.deepEqual(
+    apps.filterApps(all, ' TE  ', []).map((a) => a.id),
+    ['b', 'c'],
+    'every word, any case',
+  );
+  assert.deepEqual(
+    apps.filterApps(all, 'text edit', []).map((a) => a.id),
+    ['b'],
+  );
+  assert.deepEqual(apps.filterApps(all, 'zzz', []), []);
+  assert.deepEqual(
+    apps.filterApps(all, '', [all[2]]).map((a) => a.id),
+    ['c', 'a', 'b'],
+    'favourites first',
+  );
+
+  // A wish is used once and only for its own tab.
+  apps.wishToStart('tab1', 'id1');
+  assert.equal(apps.takeWish('tab2'), null);
+  assert.equal(apps.takeWish('tab1'), 'id1');
+  assert.equal(apps.takeWish('tab1'), null);
+
+  const up = { status: 'connected', apps: true, watching: false, viewOnly: false, locked: false };
+  assert.equal(apps.readyToStart(up), true);
+  for (const change of [
+    { status: 'connecting' },
+    { apps: false },
+    { watching: true },
+    { viewOnly: true },
+    { locked: true },
+  ]) {
+    assert.equal(apps.readyToStart({ ...up, ...change }), false, JSON.stringify(change));
+  }
+}
+// Colour pictures: the mark in the top bit of the first byte, as in
+// VideoHeader::encode.
+const tinted = new Uint8Array(20);
+const tintedView = new DataView(tinted.buffer);
+tintedView.setUint8(0, 0x81);
+tintedView.setUint8(1, 1);
+tintedView.setUint32(2, 41);
+tintedView.setUint16(14, 1920);
+tintedView.setUint16(16, 1080);
+const tint = parseFrame(tinted.buffer);
+assert.equal(tint.colour, true);
+assert.equal(tint.codec, 'h264');
+assert.deepEqual([tint.sequence, tint.width, tint.height], [41, 1920, 1080]);
+assert.equal(parseFrame(new Uint8Array(30).fill(0x89).buffer), null, 'mark and unknown codec');
+
+const { ColourPairing, combine, matrixOf, BT709, BT601 } = loadTs(
+  'src/lib/remoteDesktop/colour.ts',
+);
+{
+  const pairing = new ColourPairing();
+  // Colour first, or of an older picture: not applied.
+  assert.equal(pairing.colourArrived(5), false, 'no main picture yet');
+  pairing.mainArrived(5);
+  assert.equal(pairing.ready(), false, 'nothing to combine yet');
+  pairing.mainShown(5);
+  assert.equal(pairing.colourArrived(4), false, 'of an older picture');
+  assert.equal(pairing.ready(), false);
+  assert.equal(pairing.colourArrived(5), true);
+  assert.equal(pairing.ready(), true);
+  // A newer picture arrives while the colour is on its way or waiting.
+  pairing.mainArrived(6);
+  assert.equal(pairing.ready(), false, 'the colour is of the old picture');
+  assert.equal(pairing.colourArrived(5), false);
+  // Shown late: the colour arrived but the picture it is of is not painted.
+  assert.equal(pairing.colourArrived(6), true);
+  assert.equal(pairing.ready(), false, 'still showing 5');
+  pairing.mainShown(6);
+  assert.equal(pairing.ready(), true);
+  pairing.spent();
+  assert.equal(pairing.ready(), false, 'applied once');
+  // The sequence wraps.
+  pairing.mainArrived(0);
+  pairing.mainShown(0);
+  assert.equal(pairing.colourArrived(0), true);
+  assert.equal(pairing.ready(), true);
+  pairing.reset();
+  assert.equal(pairing.ready(), false);
+}
+assert.equal(matrixOf('bt709'), BT709);
+assert.equal(matrixOf(undefined), BT709);
+assert.equal(matrixOf('smpte170m'), BT601);
+
+{
+  // What the host does (squeeze in host/colour.rs) and a decoder does, by
+  // the book, to check that the shader's maths undoes it.
+  const clamp8 = (v) => Math.min(255, Math.max(0, v));
+  const squeeze = (c) => 16 + Math.floor(((c - 16) * 219 + 112) / 224);
+  const forward = ([r, g, b], { kr, kb }) => {
+    const kg = 1 - kr - kb;
+    const y = kr * r + kg * g + kb * b;
+    return [y, (b - y) / (2 * (1 - kb)), (r - y) / (2 * (1 - kr))];
+  };
+  const toLimited = ([y, cb, cr]) => [
+    Math.round(16 + 219 * y),
+    clamp8(Math.round(128 + 224 * cb)),
+    clamp8(Math.round(128 + 224 * cr)),
+  ];
+  const decoded = ([y, cb, cr], { kr, kb }) => {
+    const kg = 1 - kr - kb;
+    const [Y, U, V] = [(y - 16) / 219, (cb - 128) / 224, (cr - 128) / 224];
+    const r = Y + 2 * (1 - kr) * V;
+    const b = Y + 2 * (1 - kb) * U;
+    return [r, (Y - kr * r - kb * b) / kg, b];
+  };
+  for (const matrix of [BT709, BT601]) {
+    for (const rgb of [
+      [0.9, 0.2, 0.1],
+      [0.1, 0.3, 0.9],
+      [0.5, 0.5, 0.5],
+      [0.8, 0.8, 0.2],
+      [0.2, 0.6, 0.3],
+    ]) {
+      const [y, cb, cr] = toLimited(forward(rgb, matrix));
+      // The main picture lost its colour: here, a gray of the same luma.
+      const main = decoded([y, 128, 128], matrix);
+      const level = (c) => squeeze(c) / 255;
+      const got = combine(main, level(cb), level(cr), matrix);
+      got.forEach((c, i) => assert.ok(Math.abs(c - rgb[i]) < 0.012, `${rgb} ${got} ${i}`));
+    }
+  }
+  // Without colour (gray picture) the main one is unchanged.
+  const gray = combine([0.4, 0.4, 0.4], 125.5 / 255, 125.5 / 255);
+  gray.forEach((c) => assert.ok(Math.abs(c - 0.4) < 1e-9));
+}
+console.log('remote colour tests passed');
+assert.equal(parsePrefs(null).trueColour, true, 'on unless switched off');
+assert.equal(parsePrefs('{"trueColour":false}').trueColour, false);
