@@ -41,6 +41,8 @@ export interface UiSlice {
   setShowLocalTerminalModal: (show: boolean) => void;
   showSerialModal: boolean;
   setShowSerialModal: (show: boolean) => void;
+  showRemoteModal: boolean;
+  setShowRemoteModal: (show: boolean) => void;
   dockerPicker: { tabId: string; containers: DockerContainer[] } | null;
   setDockerPicker: (p: { tabId: string; containers: DockerContainer[] } | null) => void;
 
@@ -104,6 +106,9 @@ export function createUiSlice(initialLocale: Locale): StateCreator<UiSlice, [], 
         case 'serial':
           set({ editingSession: session, showSerialModal: true });
           break;
+        case 'remotedesktop':
+          set({ editingSession: session, showRemoteModal: true });
+          break;
         case 'localshell':
           set({ editingSession: session, showLocalTerminalModal: true });
           break;
@@ -121,6 +126,8 @@ export function createUiSlice(initialLocale: Locale): StateCreator<UiSlice, [], 
     setShowLocalTerminalModal: (show) => set({ showLocalTerminalModal: show }),
     showSerialModal: false,
     setShowSerialModal: (show) => set({ showSerialModal: show }),
+    showRemoteModal: false,
+    setShowRemoteModal: (show) => set({ showRemoteModal: show }),
     dockerPicker: null,
     setDockerPicker: (p) => set({ dockerPicker: p }),
 

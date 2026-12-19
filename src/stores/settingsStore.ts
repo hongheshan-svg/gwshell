@@ -40,6 +40,9 @@ export interface AppSettings {
   keymapOverrides: Record<string, string | null>;
   quakeEnabled: boolean;
   quakeHotkey: string;
+  /** Hides every window, and brings them back. */
+  bossKeyEnabled: boolean;
+  bossKey: string;
   homeView: 'card' | 'table';
   // Append terminal output (ANSI-stripped) to per-session log files
   sessionLogEnabled: boolean;
@@ -80,6 +83,8 @@ export const defaultSettings: AppSettings = {
   keymapOverrides: {},
   quakeEnabled: false,
   quakeHotkey: 'CommandOrControl+Shift+Backquote',
+  bossKeyEnabled: false,
+  bossKey: 'CommandOrControl+Shift+Backslash',
   homeView: 'card',
   sessionLogEnabled: false,
   terminalStickyScroll: true,

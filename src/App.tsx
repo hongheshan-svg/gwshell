@@ -19,6 +19,7 @@ import {
 import { useAppStore } from './stores/appStore';
 import { useSettingsEffects } from './hooks/useSettingsEffects';
 import { useAppBoot } from './hooks/useAppBoot';
+import { useBossKey } from './hooks/useBossKey';
 import i18n from './i18n';
 import './styles/theme.css';
 import './styles/global.css';
@@ -48,6 +49,9 @@ const LocalTerminalModal = lazy(() =>
 const SerialPortModal = lazy(() =>
   import('./components/Modals/SerialPortModal').then((m) => ({ default: m.SerialPortModal })),
 );
+const RemoteDesktopModal = lazy(() =>
+  import('./components/Modals/RemoteDesktopModal').then((m) => ({ default: m.RemoteDesktopModal })),
+);
 const SettingsModal = lazy(() =>
   import('./components/Settings/SettingsModal').then((m) => ({ default: m.SettingsModal })),
 );
@@ -56,6 +60,17 @@ const AppMenu = lazy(() =>
 );
 const UpdateChecker = lazy(() =>
   import('./components/UpdateChecker/UpdateChecker').then((m) => ({ default: m.UpdateChecker })),
+);
+const RemotePowerPlan = lazy(() =>
+  import('./components/RemoteDesktop/RemotePowerPlan').then((m) => ({
+    default: m.RemotePowerPlan,
+  })),
+);
+const RemoteVisitor = lazy(() =>
+  import('./components/RemoteDesktop/RemoteVisitor').then((m) => ({ default: m.RemoteVisitor })),
+);
+const RemoteConsent = lazy(() =>
+  import('./components/RemoteDesktop/RemoteConsent').then((m) => ({ default: m.RemoteConsent })),
 );
 const SecurityNotice = lazy(() =>
   import('./components/SecurityNotice/SecurityNotice').then((m) => ({ default: m.SecurityNotice })),
@@ -76,6 +91,7 @@ const GroupDefaultsModal = lazy(() =>
 function App() {
   useSettingsEffects();
   useAppBoot();
+  useBossKey();
 
   const {
     tabs,
@@ -87,6 +103,7 @@ function App() {
     showDockerModal,
     showLocalTerminalModal,
     showSerialModal,
+    showRemoteModal,
     showSettings,
     showAppMenu,
     showCommandPalette,
@@ -110,6 +127,7 @@ function App() {
       showDockerModal: s.showDockerModal,
       showLocalTerminalModal: s.showLocalTerminalModal,
       showSerialModal: s.showSerialModal,
+      showRemoteModal: s.showRemoteModal,
       showSettings: s.showSettings,
       showAppMenu: s.showAppMenu,
       showCommandPalette: s.showCommandPalette,
@@ -159,6 +177,10 @@ function App() {
   return (
     <I18nextProvider i18n={i18n}>
       {vaultLocked && <UnlockScreen />}
+      <Suspense fallback={null}>
+        <RemoteVisitor />
+        <RemotePowerPlan />
+      </Suspense>
       <div className="app-root">
         <TitleBar />
         <div className={`app-layout${sidebarCollapsed ? ' app-layout--sidebar-collapsed' : ''}`}>
@@ -225,11 +247,13 @@ function App() {
           {showDockerModal && <DockerModal />}
           {showLocalTerminalModal && <LocalTerminalModal />}
           {showSerialModal && <SerialPortModal />}
+          {showRemoteModal && <RemoteDesktopModal />}
           {showSettings && <SettingsModal />}
           {showAppMenu && <AppMenu />}
           {showCommandPalette && <CommandPalette />}
           {groupDefaultsTarget !== null && <GroupDefaultsModal />}
           <UpdateChecker />
+          <RemoteConsent />
           <SecurityNotice />
           <ServerPanel />
         </Suspense>

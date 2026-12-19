@@ -2,7 +2,14 @@ import React from 'react';
 import { detectOsDistro } from '../../lib/osDistro';
 
 export type ProtocolIconType =
-  'ssh' | 'localshell' | 'docker' | 'serial' | 'quickconnect' | 'tunnel' | 'remote';
+  | 'ssh'
+  | 'localshell'
+  | 'docker'
+  | 'serial'
+  | 'remotedesktop'
+  | 'quickconnect'
+  | 'tunnel'
+  | 'remote';
 
 /** Colorful, crisp OS / Linux distribution SVG badge. */
 export const OsDistroIcon: React.FC<{ osPretty?: string | null; size?: number }> = React.memo(
@@ -288,6 +295,21 @@ export const ProtocolIcon: React.FC<{ type: ProtocolIconType; size?: number }> =
               fill="#e9d5ff"
               fillOpacity="0.88"
             />
+          </svg>
+        );
+      case 'remotedesktop':
+        return (
+          <svg
+            className="proto-svg"
+            width={size}
+            height={size}
+            viewBox="0 0 22 22"
+            aria-hidden="true"
+          >
+            <rect x="2.4" y="3.6" width="17.2" height="11.8" rx="2" fill="#0d9488" />
+            <rect x="4.2" y="5.4" width="13.6" height="8.2" rx="0.9" fill="#042f2e" />
+            <path d="M9.4 6.8v5.4l1.5-1.4 1 2 1-.5-1-1.9h2Z" fill="#99f6e4" />
+            <path d="M7.4 18.4h7.2" stroke="#5eead4" strokeWidth="1.6" strokeLinecap="round" />
           </svg>
         );
       case 'quickconnect':

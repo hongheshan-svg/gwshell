@@ -18,8 +18,17 @@
         overflow: hidden;
         background: #07090d;
       }
+
+      /* Drawings on this computer's screen, with nothing around them. */
+      :root.gw-overlay,
+      :root.gw-overlay body {
+        background: transparent;
+      }
     </style>
     <script>
+      if (window.__GWSHELL_NOTES__ !== undefined) {
+        document.documentElement.classList.add('gw-overlay');
+      }
       // Global event delegate: intercepts native *window-control* clicks using
       // DOM events + Tauri IPC. Works instantly even while the 666KB React
       // bundle is still being parsed, because this listener is registered in
@@ -31,7 +40,7 @@
       // stopPropagation() (swallowing the click) and fire a non-existent IPC call,
       // making the button appear completely dead.
       // Only genuine window-plugin actions are handled here; `exit` goes
-      // through `quit_app` so Rust runs `shutdown_cleanup` before exiting.
+      // through `close_main_window`, as Rust decides between hiding and quitting.
       var GW_WINDOW_ACTIONS = { minimize: 1, toggle_maximize: 1 };
       document.addEventListener(
         'click',

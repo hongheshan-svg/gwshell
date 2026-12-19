@@ -85,6 +85,7 @@ pub enum SessionType {
     LocalShell,
     Docker,
     Serial,
+    RemoteDesktop,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

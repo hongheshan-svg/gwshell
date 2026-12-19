@@ -27,8 +27,9 @@ dist-ssr
 # Tauri signing keys
 .tauri/
 
-# Claude Code
-.claude/
+# Claude Code: local state stays ignored, shared project skills are tracked
+.claude/*
+!.claude/skills/
 
 # Browser MCP screenshot artifacts
 .playwright-mcp/

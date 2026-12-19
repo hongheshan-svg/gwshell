@@ -1,4 +1,6 @@
 mod agent;
+mod autostart;
+mod boss_key;
 mod commands;
 mod crypto;
 pub mod database;
@@ -6,12 +8,14 @@ mod docker;
 mod history;
 mod metrics;
 mod pty;
+mod remote;
 mod serial;
 mod session;
 mod ssh;
 mod ssh_config;
 mod state;
 mod totp;
+mod tray;
 mod vault;
 mod window;
 
@@ -22,7 +26,7 @@ use parking_lot::Mutex;
 use pty::PtyManager;
 use serial::SerialManager;
 use ssh::SshManager;
-use state::{redacted_sessions_for_frontend, shutdown_cleanup};
+use state::redacted_sessions_for_frontend;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::Manager;
@@ -30,6 +34,9 @@ use window::{compute_os_info, toggle_quake_window, OS_INFO};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if remote::unattended::run_from_args() {
+        return;
+    }
     // Warm the keyring master key off the main thread so the synchronous session
     // decrypt below overlaps Database::new()'s file I/O instead of blocking cold
     // start on a (one-time, memoized) keychain lookup.
@@ -51,16 +58,13 @@ pub fn run() {
         sessions: Mutex::new(initial_sessions),
         db,
         metrics: metrics::MetricsManager::new(),
+        remote: Arc::default(),
     });
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // When a second instance is launched, focus the existing window
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            tray::show(app);
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -72,6 +76,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             window::app_ready,
             window::quit_app,
+            boss_key::boss_key_set,
+            tray::close_main_window,
             window::get_os_info,
             window::open_external_url,
             commands::pty::create_local_shell,
@@ -108,6 +114,57 @@ pub fn run() {
             commands::metrics::detect_remote_os,
             commands::metrics::probe_remote_env,
             commands::metrics::ping_host,
+            commands::remote::remote_host_status,
+            commands::remote::remote_host_configure,
+            commands::remote::remote_host_disconnect,
+            commands::remote::remote_host_request,
+            commands::remote::remote_host_answer,
+            commands::remote::remote_host_renew_code,
+            commands::remote::remote_host_choose_code,
+            commands::remote::remote_host_power_plan,
+            commands::remote::remote_host_power_cancel,
+            commands::remote::remote_host_request_permissions,
+            commands::remote::remote_connect,
+            commands::remote::remote_send,
+            commands::remote::remote_disconnect,
+            commands::remote::remote_wake,
+            commands::remote::remote_servers,
+            commands::remote::remote_set_servers,
+            commands::remote::remote_file_list,
+            commands::remote::remote_file_upload,
+            commands::remote::remote_file_download,
+            commands::remote::remote_file_stop,
+            commands::remote::remote_file_make_dir,
+            commands::remote::remote_file_rename,
+            commands::remote::remote_file_delete,
+            commands::remote::remote_local_dir,
+            commands::remote::remote_dir_download,
+            autostart::autostart_enabled,
+            autostart::autostart_set,
+            commands::remote::remote_host_controller,
+            commands::remote::remote_host_offer,
+            commands::remote::remote_reveal,
+            commands::remote::remote_save_begin,
+            commands::remote::remote_save_append,
+            commands::remote::remote_save_finish,
+            commands::remote::remote_host_log,
+            commands::remote::remote_host_log_clear,
+            commands::remote::remote_mini_opacity,
+            commands::remote::remote_local_file,
+            commands::remote::remote_window_open,
+            commands::remote::remote_windows,
+            commands::remote::remote_windows_close,
+            commands::remote::remote_view_open,
+            commands::remote::remote_notes,
+            commands::remote::remote_unlock,
+            commands::remote::remote_unlock_saved,
+            commands::remote::remote_unlock_forget,
+            commands::remote::remote_forward_start,
+            commands::remote::remote_forward_stop,
+            commands::remote::remote_terminal_open,
+            commands::remote::remote_terminal_write,
+            commands::remote::remote_terminal_resize,
+            commands::remote::remote_terminal_close,
             commands::serial::serial_open,
             commands::serial::write_to_serial,
             commands::serial::close_serial,
@@ -185,7 +242,7 @@ pub fn run() {
                     // bypasses React entirely. Uses raw Tauri IPC as a guaranteed exit path.
                     "document.addEventListener('click',function(e){{",
                     "if(e.target&&e.target.closest&&e.target.closest('[data-gw-action=\"exit\"]')){{",
-                    "try{{window.__TAURI_INTERNALS__.invoke('quit_app')}}catch(_){{",
+                    "try{{window.__TAURI_INTERNALS__.invoke('close_main_window')}}catch(_){{",
                     "try{{window.__TAURI_INTERNALS__.invoke('plugin:process|exit',{{code:0}})}}catch(__){{}}",
                     "}}",
                     "}}",
@@ -227,13 +284,23 @@ pub fn run() {
 
             let main_window = builder.build()?;
 
-            let cleanup_state = app.state::<Arc<AppState>>().inner().clone();
+            let handle = app.handle().clone();
             main_window.on_window_event(move |event| {
-                if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                    shutdown_cleanup(&cleanup_state);
-                    std::process::exit(0);
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    tauri::async_runtime::spawn(tray::close_main_window(handle.clone()));
                 }
             });
+
+            {
+                let (state, handle) = (
+                    app.state::<Arc<AppState>>().inner().clone(),
+                    app.handle().clone(),
+                );
+                tauri::async_runtime::spawn(async move {
+                    state.remote.resume_host(&state, &handle).await;
+                });
+            }
 
             // ---- Quake dropdown console: register global hotkey (opt-in) ----
             {
@@ -281,6 +348,17 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running GWShell");
+        .build(tauri::generate_context!())
+        .expect("error while running GWShell")
+        .run(|_app, _event| {
+            // A click on the Dock icon.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = _event
+            {
+                tray::show(_app);
+            }
+        });
 }

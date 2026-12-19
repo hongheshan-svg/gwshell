@@ -41,12 +41,13 @@ export function createKeymapHandler(
   return (e: KeyboardEvent) => {
     if (e.defaultPrevented) return;
     // Never fire app-level shortcuts behind the vault lock screen or while
-    // capturing a shortcut inside Settings -> ShortcutEditor.
+    // capturing a shortcut inside Settings -> ShortcutEditor. A focused remote
+    // desktop gets every key: they belong to the other machine.
     if (useAppStore.getState().vaultLocked) return;
     if (
       typeof document !== 'undefined' &&
       document.activeElement instanceof HTMLElement &&
-      document.activeElement.closest('[data-shortcut-capture]')
+      document.activeElement.closest('[data-shortcut-capture], [data-remote-input]')
     ) {
       return;
     }

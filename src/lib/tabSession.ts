@@ -15,7 +15,7 @@ const KEY = 'gwshell.openTabs';
 
 // Only tab types that TerminalView.setupConnection auto-reconnects on mount.
 // docker/sftp/asset-list are excluded (no reconnect branch → would restore dead).
-const RESTORABLE_TYPES = new Set<TabInfo['type']>(['ssh', 'localshell', 'serial']);
+const RESTORABLE_TYPES = new Set<TabInfo['type']>(['ssh', 'localshell', 'serial', 'remotedesktop']);
 
 // Returns the restorable subset of tabs: only reconnectable types, tabs whose
 // session still exists, and non-_temporary (Quick Connect) sessions.

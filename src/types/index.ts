@@ -1,7 +1,7 @@
 export interface SessionConfig {
   id: string;
   name: string;
-  session_type: 'ssh' | 'localshell' | 'docker' | 'serial';
+  session_type: 'ssh' | 'localshell' | 'docker' | 'serial' | 'remotedesktop';
   group?: string;
   host?: string;
   port?: number;
@@ -73,7 +73,7 @@ export interface TabInfo {
   id: string;
   sessionId: string;
   title: string;
-  type: 'ssh' | 'localshell' | 'docker' | 'serial' | 'asset-list';
+  type: SessionConfig['session_type'] | 'asset-list';
   connected: boolean;
 }
 

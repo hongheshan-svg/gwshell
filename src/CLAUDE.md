@@ -10,3 +10,9 @@ Tabs not currently in a grid slot stay mounted but hidden so their xterm instanc
 ## i18n Rule
 
 Every user-facing string goes through i18next. `gwshell.en.json` and `gwshell.zh.json` must stay key-for-key identical — add/remove keys in both files together.
+
+## Remote Desktop
+
+Live sessions are kept outside React in `lib/remoteDesktop/session.ts`, and each owns its canvas, so layout changes never reconnect. Its file transfers (`transfers.ts`) outlast a lost connection too. Other displays and the mini window are separate Tauri windows that load `main.tsx` without `App` (`view.ts`, `RemoteViewWindow.tsx`; `NotesOverlay.tsx` for drawings on this computer): they only take part in the main window's connection, so never start a session or a store there. `destroyTerminal` closes them. While an element with `data-remote-input` has focus, app shortcuts are off (`keymap/dispatch.ts`): every key belongs to the other machine, except the session shortcuts (`lib/remoteDesktop/shortcuts.ts`, handled in `RemoteStage.tsx`).
+
+- **File drops**: use `useFileDrop` (`lib/remoteDesktop/drop.ts`) for new drop targets. On macOS Tauri reports drop positions in CSS pixels, although typed as physical ones, so `toLogical()` is wrong there.

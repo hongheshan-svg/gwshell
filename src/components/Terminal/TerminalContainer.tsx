@@ -3,8 +3,17 @@ import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../stores/appStore';
 import { TerminalView } from './TerminalView';
+import { RemoteDesktopView } from '../RemoteDesktop/RemoteDesktopView';
 import { TerminalAiDock } from './TerminalAiDock';
+import type { TabInfo } from '../../types';
 import { EmptyIllustration } from '../Icons/BrandIcons';
+
+const TabView: React.FC<{ tab: TabInfo; isActive: boolean; visible?: boolean }> = (props) =>
+  props.tab.type === 'remotedesktop' ? (
+    <RemoteDesktopView {...props} />
+  ) : (
+    <TerminalView {...props} />
+  );
 
 export const TerminalContainer: React.FC = () => {
   const { t } = useTranslation();
@@ -71,25 +80,21 @@ export const TerminalContainer: React.FC = () => {
                   if (!isActive) setActiveTab(tab.id);
                 }}
               >
-                <TerminalView tab={tab} isActive={isActive} visible={!viewingAssetList} />
+                <TabView tab={tab} isActive={isActive} visible={!viewingAssetList} />
               </div>
             );
           })}
           {offGrid.length > 0 && (
             <div style={{ display: 'none' }}>
               {offGrid.map((tab) => (
-                <TerminalView key={tab.id} tab={tab} isActive={false} visible={false} />
+                <TabView key={tab.id} tab={tab} isActive={false} visible={false} />
               ))}
             </div>
           )}
         </>
       ) : (
         terminalTabs.map((tab) => (
-          <TerminalView
-            key={tab.id}
-            tab={tab}
-            isActive={!viewingAssetList && tab.id === activeTabId}
-          />
+          <TabView key={tab.id} tab={tab} isActive={!viewingAssetList && tab.id === activeTabId} />
         ))
       )}
       <TerminalAiDock />

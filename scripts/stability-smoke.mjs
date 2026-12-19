@@ -145,6 +145,12 @@ const ALLOWED_EVENT_NAMES = [
   'ssh-exit',
   'serial-data',
   'serial-exit',
+  // remote desktop: display list, errors and pongs (clipboard stays in Rust)
+  'remote-event',
+  'remote-exit',
+  // drawings on this computer's screen, and the windows open for a session
+  'remote-note',
+  'remote-windows',
   // sftp transfer progress
   'sftp-progress',
   // remote server metrics polling
@@ -164,6 +170,9 @@ const ALLOWED_EVENT_NAMES = [
   'agent-error',
   'agent-alert-auto-started',
 ];
+
+// Sent by the main window to the windows of a remote session.
+const FRONTEND_EVENT_NAMES = ['remote-view-only'];
 
 function runGrep(pattern, dir) {
   try {
@@ -269,7 +278,7 @@ function checkEventNameParity() {
   }
   // Every frontend-listened prefix must be emitted by the backend.
   for (const name of frontendPrefixes) {
-    if (!backendPrefixes.includes(name))
+    if (!backendPrefixes.includes(name) && !FRONTEND_EVENT_NAMES.includes(name))
       errors.push(`Frontend listens for "${name}-{id}" but backend never emits it.`);
   }
   // Every allowlisted name must actually be emitted by the backend.
@@ -284,15 +293,12 @@ function checkEventNameParity() {
 
 // ---- capabilities allowlist ----
 //
-// Enforces an explicit allowlist of Tauri capabilities (permissions) granted
-// to the main window. Adding a new permission forces a security review here —
-// the check fails until the new permission is added to this Set.
+// Enforces explicit allowlists of Tauri capabilities (permissions) granted
+// to the main window and to the remote desktop's extra windows. Adding a new permission forces a security review here —
+// the check fails until the new permission is added here.
 
 function checkCapabilitiesAllowlist() {
-  const caps = JSON.parse(
-    fs.readFileSync(path.join(SRC_TAURI, 'capabilities/default.json'), 'utf8'),
-  );
-  const allowed = new Set([
+  const main = new Set([
     'core:default',
     'opener:allow-open-path',
     'dialog:allow-open',
@@ -308,6 +314,8 @@ function checkCapabilitiesAllowlist() {
     'core:window:allow-show',
     'core:window:allow-hide',
     'core:window:allow-set-focus',
+    // Only for keeping the pointer in the window during remote control.
+    'core:window:allow-set-cursor-grab',
     'updater:allow-check',
     'updater:allow-download-and-install',
     'deep-link:default',
@@ -318,11 +326,28 @@ function checkCapabilitiesAllowlist() {
     'global-shortcut:default',
   ]);
   const errors = [];
-  for (const perm of caps.permissions || []) {
-    if (!allowed.has(perm))
-      errors.push(
-        `capabilities/default.json grants "${perm}" which is not on the allowlist — add it here (forces security review).`,
-      );
+  const allowlists = {
+    'default.json': main,
+    // Pages that only show a picture or drawings.
+    'remote-windows.json': new Set([
+      'core:event:allow-listen',
+      'core:event:allow-unlisten',
+      'core:window:allow-close',
+    ]),
+  };
+  for (const file of fs.readdirSync(path.join(SRC_TAURI, 'capabilities'))) {
+    const allowed = allowlists[file];
+    if (!allowed) {
+      errors.push(`capabilities/${file} has no allowlist — add one here (forces security review).`);
+      continue;
+    }
+    const caps = JSON.parse(fs.readFileSync(path.join(SRC_TAURI, 'capabilities', file), 'utf8'));
+    for (const perm of caps.permissions || []) {
+      if (!allowed.has(perm))
+        errors.push(
+          `capabilities/${file} grants "${perm}" which is not on the allowlist — add it here (forces security review).`,
+        );
+    }
   }
   return { ok: errors.length === 0, errors };
 }

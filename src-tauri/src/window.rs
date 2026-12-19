@@ -1,6 +1,7 @@
-use crate::state::{shutdown_cleanup, AppState};
+use crate::state::AppState;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 
 pub static OS_INFO: OnceLock<serde_json::Value> = OnceLock::new();
 
@@ -55,15 +56,29 @@ pub async fn get_os_info() -> serde_json::Value {
 /// the webview finishes parsing HTML/CSS.
 #[tauri::command]
 pub async fn app_ready(window: tauri::WebviewWindow) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let first = !STARTED.swap(true, Ordering::Relaxed);
+    // Nobody asked for the window when the system started the app.
+    if first && std::env::args().any(|arg| arg == crate::autostart::ARGUMENT) {
+        // Hosting takes a moment to start.
+        let state = window.state::<Arc<AppState>>().inner().clone();
+        for _ in 0..50 {
+            if state.remote.stays_open() {
+                return crate::tray::hide(window.app_handle()).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let _ = window.show();
+        let _ = window.minimize();
+        return;
+    }
     let _ = window.show();
     let _ = window.set_focus();
 }
 
 #[tauri::command]
-pub fn quit_app(app_handle: tauri::AppHandle, state: State<'_, Arc<AppState>>) {
-    shutdown_cleanup(state.inner());
-    app_handle.exit(0);
-    std::process::exit(0);
+pub fn quit_app(app_handle: tauri::AppHandle) {
+    crate::tray::quit(&app_handle);
 }
 
 // ---- Quake (dropdown console) ----
@@ -126,6 +141,41 @@ fn is_safe_external_url(raw: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Make a whole window see-through. Call it on the main thread.
+#[cfg(target_os = "macos")]
+pub fn set_opacity(window: &tauri::WebviewWindow, opacity: f64) -> Result<(), String> {
+    let window = window.ns_window().map_err(|e| e.to_string())?;
+    let window = window.cast::<objc2::runtime::AnyObject>();
+    // SAFETY: Tauri keeps the NSWindow alive while its handle is, and this is
+    // the main thread.
+    unsafe {
+        let _: () = objc2::msg_send![window, setAlphaValue: opacity];
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn set_opacity(window: &tauri::WebviewWindow, opacity: f64) -> Result<(), String> {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+    let window = HWND(window.hwnd().map_err(|e| e.to_string())?.0);
+    // SAFETY: the handle belongs to a window of this thread.
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        SetLayeredWindowAttributes(window, COLORREF(0), (opacity * 255.0) as u8, LWA_ALPHA)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn set_opacity(_window: &tauri::WebviewWindow, _opacity: f64) -> Result<(), String> {
+    Err("not supported on this system".into())
 }
 
 /// Open a link clicked in terminal output in the system browser. The WebView

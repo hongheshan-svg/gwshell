@@ -1,0 +1,269 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import ts from 'typescript';
+
+function loadTs(rel) {
+  const src = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+  const js = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const m = { exports: {} };
+  new Function('exports', 'require', 'module', js)(
+    m.exports,
+    // Modules next to this one are real; everything else is left out.
+    (name) => (name.startsWith('./') ? loadTs(path.join(path.dirname(rel), `${name}.ts`)) : {}),
+    m,
+  );
+  return m.exports;
+}
+
+const { parseFrame, codecString } = loadTs('src/lib/remoteDesktop/video.ts');
+const { mapModifier, keyMessages, pointerPosition, wheelLines, enqueue, cursorCss } = loadTs(
+  'src/lib/remoteDesktop/input.ts',
+);
+
+// Same layout as VideoHeader::encode in protocol.rs.
+const bytes = new Uint8Array(20);
+const view = new DataView(bytes.buffer);
+view.setUint8(0, 2);
+view.setUint8(1, 1);
+view.setUint32(2, 7);
+view.setBigUint64(6, 1n << 40n);
+view.setUint16(14, 3840);
+view.setUint16(16, 2160);
+bytes.set([0xaa, 0xbb], 18);
+const frame = parseFrame(bytes.buffer);
+assert.deepEqual(
+  { ...frame, data: [...frame.data] },
+  {
+    codec: 'hevc',
+    keyframe: true,
+    sequence: 7,
+    captureUs: 2 ** 40,
+    width: 3840,
+    height: 2160,
+    data: [0xaa, 0xbb],
+  },
+);
+assert.equal(parseFrame(new ArrayBuffer(18)), null, 'a header without data is rejected');
+assert.equal(parseFrame(new Uint8Array(30).fill(9).buffer), null, 'unknown codec is rejected');
+
+const h264 = new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0xac, 0, 0, 0, 1, 0x68, 0xee]);
+assert.equal(codecString('h264', h264), 'avc1.64002a');
+// Main profile, level 5.1, with emulation-prevention bytes in the zero runs.
+const hevc = new Uint8Array([
+  0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00,
+  0x00, 0x03, 0x00, 0x99, 0xa0,
+]);
+assert.equal(codecString('hevc', hevc), 'hvc1.1.6.L153.B0');
+assert.equal(codecString('h264', new Uint8Array([0, 0, 0, 1, 0x41, 1, 2, 3])), null);
+
+assert.equal(mapModifier('MetaLeft', true, false), 'ControlLeft');
+assert.equal(mapModifier('ControlLeft', false, true), 'MetaLeft');
+assert.equal(mapModifier('MetaLeft', true, true), 'MetaLeft');
+
+// Cmd+C on a Mac: the C release is never reported, so it is sent at once.
+assert.deepEqual(keyMessages({ code: 'KeyC', down: true, metaKey: true }, true, false), [
+  { t: 'key', code: 'KeyC', down: true },
+  { t: 'key', code: 'KeyC', down: false },
+]);
+assert.deepEqual(keyMessages({ code: 'MetaLeft', down: false, metaKey: false }, true, false), [
+  { t: 'key', code: 'ControlLeft', down: false },
+]);
+assert.deepEqual(keyMessages({ code: 'KeyC', down: true, metaKey: false }, true, true), [
+  { t: 'key', code: 'KeyC', down: true },
+]);
+
+// 1600x900 video in a 1000x1000 box: 218.75 px bars above and below.
+const rect = { left: 0, top: 0, width: 1000, height: 1000 };
+const video = { width: 1600, height: 900 };
+assert.deepEqual(pointerPosition(500, 500, rect, video), { x: 0.5, y: 0.5 });
+assert.deepEqual(pointerPosition(0, 218.75, rect, video), { x: 0, y: 0 });
+assert.deepEqual(pointerPosition(1000, 1000, rect, video), { x: 1, y: 1 });
+assert.equal(pointerPosition(1, 1, rect, { width: 0, height: 0 }), null);
+
+assert.equal(wheelLines(80, 0), 2);
+assert.equal(wheelLines(3, 1), 3);
+
+const queue = [];
+enqueue(queue, { t: 'mouse_move', x: 0, y: 0 });
+enqueue(queue, { t: 'mouse_move', x: 1, y: 1 });
+enqueue(queue, { t: 'mouse_button', button: 'left', down: true });
+enqueue(queue, { t: 'mouse_move', x: 0.5, y: 0.5 });
+enqueue(queue, { t: 'scroll', dx: 0, dy: 1 });
+enqueue(queue, { t: 'scroll', dx: 0, dy: 2 });
+assert.deepEqual(queue, [
+  { t: 'mouse_move', x: 1, y: 1 },
+  { t: 'mouse_button', button: 'left', down: true },
+  { t: 'mouse_move', x: 0.5, y: 0.5 },
+  { t: 'scroll', dx: 0, dy: 3 },
+]);
+
+assert.equal(cursorCss({ name: 'text' }), 'text');
+assert.equal(cursorCss({ name: 'x; color: red' }), 'default');
+assert.equal(
+  cursorCss({ image: { png_base64: 'iVBO', x: 4, y: 9 } }),
+  'url("data:image/png;base64,iVBO") 4 9, default',
+);
+assert.equal(cursorCss({ image: { png_base64: '") evil', x: 0, y: 0 } }), 'default');
+
+const { scheduleAt, splitChannels } = loadTs('src/lib/remoteDesktop/audio.ts');
+assert.equal(scheduleAt(10, 0), 10.04, 'restarts with a small lead after a gap');
+assert.equal(scheduleAt(10, 10.06), 10.06, 'queues back to back');
+assert.equal(scheduleAt(10, 10.3), null, 'drops sound that lags too far');
+const sound = new DataView(new ArrayBuffer(16));
+[16384, -32768, 0, 8192].forEach((s, i) => sound.setInt16(8 + i * 2, s, true));
+assert.deepEqual(
+  splitChannels(sound.buffer).map((c) => [...c]),
+  [
+    [0.5, 0],
+    [-1, 0.25],
+  ],
+);
+
+console.log('remote desktop tests passed');
+
+const { padState, PadTracker } = loadTs('src/lib/remoteDesktop/gamepad.ts');
+const button = (value) => ({ pressed: value > 0.1, value });
+const pad = (held = {}, axes = [0, 0, 0, 0]) => ({
+  connected: true,
+  mapping: 'standard',
+  axes,
+  buttons: Array.from({ length: 17 }, (_, i) => button(held[i] ?? 0)),
+});
+assert.deepEqual(padState(pad({ 0: 1, 7: 1, 12: 1 }, [1, 1, 0, -1])), {
+  buttons: 0x1001,
+  lt: 0,
+  rt: 255,
+  lx: 32767,
+  ly: -32767,
+  rx: 0,
+  ry: 32767,
+});
+const tracker = new PadTracker();
+assert.deepEqual(tracker.poll([pad()], true), [], 'an idle controller stays unplugged');
+assert.equal(tracker.poll([pad({ 0: 1 })], true)[0].state.buttons, 0x1000);
+assert.deepEqual(tracker.poll([pad({ 0: 1 })], true), [], 'no change, nothing to send');
+assert.equal(tracker.poll([pad({ 0: 1 })], false)[0].state.buttons, 0, 'released without focus');
+assert.deepEqual(tracker.poll([null], true), [{ t: 'gamepad_gone', index: 0 }]);
+const padQueue = [];
+const padMessage = (buttons, lx) => ({ t: 'gamepad', index: 0, state: { buttons, lx } });
+[padMessage(1, 5), padMessage(1, 9), padMessage(0, 9)].forEach((m) => enqueue(padQueue, m));
+assert.deepEqual(padQueue, [padMessage(1, 9), padMessage(0, 9)], 'presses survive merging');
+console.log('gamepad tests passed');
+
+const { parsePrefs, parseRules, bitrateFor, retryDelay, DEFAULT_PREFS } = loadTs(
+  'src/lib/remoteDesktop/prefs.ts',
+);
+assert.deepEqual(parsePrefs(null), DEFAULT_PREFS);
+assert.deepEqual(parsePrefs('not json'), DEFAULT_PREFS);
+const saved = { display: 3, fps: 90, bitrateKbps: 8000, maxEdge: 2560, actualSize: true };
+assert.deepEqual(parsePrefs(JSON.stringify(saved)), { ...DEFAULT_PREFS, ...saved, display: null });
+assert.deepEqual(parsePrefs('{"fps":7,"bitrateKbps":1e9,"maxEdge":5}'), DEFAULT_PREFS);
+assert.equal(bitrateFor({ bitrateKbps: null, maxEdge: 1920 }), 15_000);
+assert.equal(bitrateFor({ bitrateKbps: 3000, maxEdge: 1920 }), 3000);
+
+assert.equal(retryDelay(0, null, false), 1000);
+assert.equal(retryDelay(9, 'timed out', false), 10_000);
+assert.equal(retryDelay(10, null, false), null, 'gives up in the end');
+assert.equal(retryDelay(10, null, true), 10_000, 'a restart takes longer');
+assert.equal(retryDelay(0, 'wrong_password', true), null);
+
+const rule = { id: 'a', localPort: 8080, host: 'db', port: 5432, enabled: true };
+const badRules = [null, { ...rule, port: 0 }, { ...rule, localPort: '1' }, { ...rule, host: '' }];
+assert.deepEqual(parseRules(JSON.stringify([rule, ...badRules])), [rule]);
+assert.deepEqual(parseRules('{}'), []);
+console.log('remote preference tests passed');
+
+const { freeName, speedOf } = loadTs('src/lib/remoteDesktop/transfers.ts');
+assert.equal(freeName('a.txt', ['b.txt']), 'a.txt');
+assert.equal(freeName('a.txt', ['A.TXT', 'a (1).txt']), 'a (2).txt');
+assert.equal(freeName('.env', ['.env']), '.env (1)', 'a leading dot is no extension');
+assert.equal(speedOf([]), 0);
+assert.equal(speedOf([{ at: 0, done: 0 }, { at: 500, done: 1000 }]), 2000); // prettier-ignore
+console.log('remote transfer tests passed');
+
+const { comboLabel, parseCombos } = loadTs('src/lib/remoteDesktop/combos.ts');
+assert.equal(comboLabel(['ControlLeft', 'ShiftLeft', 'KeyA'], false), 'Ctrl+Shift+A');
+assert.equal(comboLabel(['MetaLeft', 'Digit3'], true), '⌘ 3');
+assert.equal(comboLabel(['F5'], false), 'F5');
+assert.deepEqual(parseCombos('[["MetaLeft","KeyL"],[],["<b>"],[1],"KeyA"]'), [['MetaLeft', 'KeyL']]); // prettier-ignore
+assert.deepEqual(parseCombos('{'), []);
+assert.equal(retryDelay(0, 'no_answer', true), null, 'asking again would only bother people');
+console.log('remote key combination tests passed');
+
+const { addPiece } = loadTs('src/lib/remoteDesktop/strokes.ts');
+const piece = (...points) => ({ id: 1, color: 0, width: 0.01, points });
+const one = addPiece([], 0, piece([0, 0], [1, 1]));
+assert.deepEqual(addPiece(one, 2, piece([2, 2]))[0].points, [[0, 0], [1, 1], [2, 2]]); // prettier-ignore
+assert.equal(addPiece(one, 0, piece([0, 0])), one, 'a piece that came before changes nothing');
+assert.equal(addPiece(one, 5, piece([9, 9])), null, 'a gap means loading everything again');
+assert.equal(addPiece([], 1, piece([9, 9])), null);
+
+const { sameDisplay } = loadTs('src/lib/remoteDesktop/windows.ts');
+const screen = (id, name) => ({ id, name, width: 1920, height: 1080, primary: false });
+assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'B'), screen(2, 'A')]).id, 1);
+assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'B'), screen(2, 'B')]).id, 2);
+assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'A')]), undefined);
+console.log('remote window and drawing tests passed');
+
+const { actionFor, DEFAULT_SHORTCUTS, isShortcut, parseShortcuts } = loadTs(
+  'src/lib/remoteDesktop/shortcuts.ts',
+);
+const chord = { ctrlKey: true, altKey: true, shiftKey: true, metaKey: false };
+assert.equal(actionFor({ ...chord, code: 'KeyF' }, DEFAULT_SHORTCUTS), 'fullscreen');
+assert.equal(actionFor({ ...chord, metaKey: true, code: 'KeyF' }, DEFAULT_SHORTCUTS), null);
+assert.equal(actionFor({ ...chord, shiftKey: false, code: 'KeyF' }, DEFAULT_SHORTCUTS), null);
+assert.equal(isShortcut(['KeyF']), false, 'typing must not trigger anything');
+assert.equal(isShortcut(['ControlLeft', 'AltLeft']), false);
+const changed = parseShortcuts('{"pen":[],"mini":["KeyM"],"toolbar":["AltLeft","KeyT"]}');
+assert.deepEqual(changed.pen, []);
+assert.deepEqual(changed.mini, DEFAULT_SHORTCUTS.mini, 'one without a modifier is ignored');
+assert.deepEqual(changed.toolbar, ['AltLeft', 'KeyT']);
+assert.deepEqual(parseShortcuts('nonsense'), DEFAULT_SHORTCUTS);
+
+const { chooseSize } = loadTs('src/lib/remoteDesktop/prefs.ts');
+const modes = { original: [1920, 1080], sizes: [[3840, 2160], [2560, 1600], [2560, 1440], [1920, 1080], [1024, 768]] }; // prettier-ignore
+assert.deepEqual(chooseSize('', modes, [2560, 1440]), [1920, 1080]);
+assert.deepEqual(chooseSize('1024x768', modes, [2560, 1440]), [1024, 768]);
+assert.deepEqual(chooseSize('1x1', modes, [2560, 1440]), [1920, 1080], 'gone meanwhile');
+assert.deepEqual(chooseSize('fit', modes, [2560, 1440]), [2560, 1440]);
+assert.deepEqual(chooseSize('fit', modes, [2880, 1800]), [2560, 1600], 'the shape comes first');
+assert.deepEqual(chooseSize('fit', { original: [1920, 1080], sizes: [] }, [800, 600]), [1920, 1080]); // prettier-ignore
+assert.equal(parsePrefs('{"hostSize":"fit"}').hostSize, 'fit');
+assert.equal(parsePrefs('{"hostSize":"<b>"}').hostSize, '');
+
+const { nextZoom } = loadTs('src/lib/remoteDesktop/prefs.ts');
+assert.deepEqual([nextZoom(1, -1), nextZoom(1, 1), nextZoom(4, 1)], [1, 1.25, 4]);
+assert.equal(parsePrefs('{"mouseSpeed":99}').mouseSpeed, 1);
+assert.equal(parsePrefs('{"mouseSpeed":2,"relayOnly":true}').relayOnly, true);
+console.log('remote shortcut tests passed');
+
+const { Lasting, smallerEdge } = loadTs('src/lib/remoteDesktop/prefs.ts');
+assert.deepEqual([5120, 3840, 2000, 1280].map(smallerEdge), [3840, 2560, 1920, null]);
+const slow = new Lasting();
+const seconds = (text) => [...text].map((c) => slow.add(c === 'x'));
+assert.equal(seconds('xxxx......').includes(true), false, 'a burst is no reason');
+assert.equal(seconds('xx.x..xx.x').at(-1), true);
+slow.reset();
+assert.equal(slow.add(true), false);
+assert.equal(parsePrefs('{"miniOpacity":0}').miniOpacity, 1, 'it could not be found again');
+assert.equal(parsePrefs('{"miniOpacity":0.5}').miniOpacity, 0.5);
+
+const { dropPoint } = loadTs('src/lib/remoteDesktop/drop.ts');
+assert.deepEqual(dropPoint({ x: 100, y: 40 }, 2, true), { x: 100, y: 40 });
+assert.deepEqual(dropPoint({ x: 100, y: 40 }, 2, false), { x: 50, y: 20 });
+console.log('remote trouble tests passed');
+
+const { parseHistory } = loadTs('src/lib/remoteDesktop/history.ts');
+const past = { id: 'a', name: 'x.txt', upload: true, size: 3, at: 5 };
+assert.deepEqual(parseHistory(JSON.stringify([past, { id: 'b' }, null])), [past]);
+assert.deepEqual(parseHistory('{'), []);
+assert.equal(parsePrefs('{"volume":0}').volume, 0);
+assert.equal(parsePrefs('{"volume":7}').volume, 1);
+assert.equal(retryDelay(0, 'idle', false), null);
+
+const { titleFor } = loadTs('src/lib/remoteDesktop/recording.ts');
+assert.equal(titleFor('PC', new Date(2026, 0, 2, 3, 4, 5)), 'PC 2026-01-02 03.04.05');

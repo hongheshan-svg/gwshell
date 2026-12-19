@@ -11,6 +11,7 @@ pub(crate) mod probe;
 mod session;
 mod sftp;
 mod transport;
+pub(crate) use transport::socks5_handshake;
 
 pub use known_hosts::trust_host;
 pub use params::ConnectParams;

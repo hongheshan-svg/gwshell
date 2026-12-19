@@ -53,6 +53,7 @@ fn session_type_str(t: &SessionType) -> &'static str {
         SessionType::LocalShell => "localshell",
         SessionType::Docker => "docker",
         SessionType::Serial => "serial",
+        SessionType::RemoteDesktop => "remotedesktop",
     }
 }
 
@@ -71,6 +72,7 @@ fn parse_session_type(s: &str) -> SessionType {
         "localshell" | "local" | "shell" | "本地" | "本地终端" => SessionType::LocalShell,
         "docker" | "容器" => SessionType::Docker,
         "serial" | "串口" => SessionType::Serial,
+        "remotedesktop" | "远程桌面" => SessionType::RemoteDesktop,
         _ => SessionType::Ssh,
     }
 }

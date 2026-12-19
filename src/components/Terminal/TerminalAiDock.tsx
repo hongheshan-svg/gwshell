@@ -15,7 +15,8 @@ export const TerminalAiDock: React.FC = () => {
     s.tabs.find((tab) => tab.id === s.activeTabId && tab.type !== 'asset-list'),
   );
 
-  if (!activeTab || agentPanelOpen) return null;
+  // On a remote desktop the pill would cover the other machine's screen corner.
+  if (!activeTab || activeTab.type === 'remotedesktop' || agentPanelOpen) return null;
 
   return (
     <button

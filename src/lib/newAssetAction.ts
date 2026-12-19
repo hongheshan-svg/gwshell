@@ -11,6 +11,8 @@ export function openNewAssetModal(type: string): void {
     store.setShowNewSession(true);
   } else if (type === 'serial') {
     store.setShowSerialModal(true);
+  } else if (type === 'remotedesktop') {
+    store.setShowRemoteModal(true);
   } else if (type === 'docker') {
     store.setShowDockerModal(true);
   } else if (type === 'localshell') {

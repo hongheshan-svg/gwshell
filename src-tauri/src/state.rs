@@ -19,6 +19,7 @@ pub struct AppState {
     pub sessions: Mutex<Vec<SessionConfig>>,
     pub db: Database,
     pub metrics: metrics::MetricsManager,
+    pub remote: Arc<crate::remote::manager::RemoteManager>,
 }
 
 pub fn redacted_session_for_frontend(session: &SessionConfig) -> SessionConfig {
@@ -98,6 +99,7 @@ pub fn shutdown_cleanup(state: &Arc<AppState>) {
     }
     state.pty_manager.close_all();
     state.serial_manager.close_all();
+    state.remote.close_all();
     // Gracefully signal SSH sessions + port/SOCKS forwards to stop. Best-effort:
     // if block_on can't run (runtime already torn down) we fall back to OS
     // reclamation, matching the previous behavior.

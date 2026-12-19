@@ -9,6 +9,7 @@ import { terminalInstances } from '../components/Terminal/terminalRegistry';
 import { tabInputSenders, resetCompletionState } from './terminalCompletionState';
 import { clearTerminalAiContext } from './terminalContext';
 import { disposeShellIntegration } from './shellIntegration';
+import { closeRemoteSession } from './remoteDesktop/session';
 
 // --- Per-tab lifecycle state (module-level singletons) ---
 
@@ -114,6 +115,7 @@ export function focusTerminalTab(tabId: string): void {
 
 /** Destroy a terminal instance associated with a tab (called when the tab closes). */
 export function destroyTerminal(tabId: string): void {
+  closeRemoteSession(tabId);
   cleanupTabListeners(tabId);
   cleanupTerminalInteractions(tabId);
   const frameId = fitFrameIds.get(tabId);

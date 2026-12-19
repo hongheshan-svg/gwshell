@@ -418,6 +418,50 @@ pub fn list_available_shells() -> Vec<ShellEntry> {
     shells
 }
 
+/// A shell (the user's default without a name) set up for our terminals.
+pub fn shell_command(shell: Option<&str>, charset: &str) -> CommandBuilder {
+    let mut cmd = resolve_shell(shell);
+
+    // Set charset-aware env vars
+    // Tell CLI/TUI apps the terminal capabilities (critical for apps like claude, vim, htop)
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("PYTHONIOENCODING", charset);
+    // Match VSCode: identify the terminal program so TUI apps and shell
+    // integration frameworks (Claude Code, starship, oh-my-posh, etc.) can
+    // detect GWShell and enable features accordingly.
+    cmd.env("TERM_PROGRAM", "gwshell");
+    cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    #[cfg(not(target_os = "windows"))]
+    {
+        let explicit_locale = match charset.to_lowercase().as_str() {
+            "gbk" | "gb2312" => Some("zh_CN.GBK"),
+            "gb18030" => Some("zh_CN.GB18030"),
+            "big5" => Some("zh_TW.Big5"),
+            "shift-jis" | "shift_jis" => Some("ja_JP.SJIS"),
+            "euc-jp" => Some("ja_JP.EUC-JP"),
+            "euc-kr" => Some("ko_KR.EUC-KR"),
+            "koi8-r" => Some("ru_RU.KOI8-R"),
+            _ => None,
+        };
+        if let Some(locale) = explicit_locale {
+            cmd.env("LANG", locale);
+        } else {
+            let inherited_is_utf8 = std::env::var("LANG")
+                .ok()
+                .map(|v| {
+                    let lower = v.to_ascii_lowercase();
+                    lower.contains("utf-8") || lower.contains("utf8")
+                })
+                .unwrap_or(false);
+            if !inherited_is_utf8 {
+                cmd.env("LANG", "en_US.UTF-8");
+            }
+        }
+    }
+    cmd
+}
+
 impl PtyManager {
     pub fn new() -> Self {
         Self {
@@ -635,46 +679,8 @@ impl PtyManager {
     ) -> Result<(), String> {
         self.close_pty(session_id);
 
-        let mut cmd = resolve_shell(shell_name.as_deref());
-
-        // Set charset-aware env vars
-        let charset_str = charset.clone().unwrap_or_else(|| "UTF-8".to_string());
-        // Tell CLI/TUI apps the terminal capabilities (critical for apps like claude, vim, htop)
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("PYTHONIOENCODING", &charset_str);
-        // Match VSCode: identify the terminal program so TUI apps and shell
-        // integration frameworks (Claude Code, starship, oh-my-posh, etc.) can
-        // detect GWShell and enable features accordingly.
-        cmd.env("TERM_PROGRAM", "gwshell");
-        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        #[cfg(not(target_os = "windows"))]
-        {
-            let explicit_locale = match charset_str.to_lowercase().as_str() {
-                "gbk" | "gb2312" => Some("zh_CN.GBK"),
-                "gb18030" => Some("zh_CN.GB18030"),
-                "big5" => Some("zh_TW.Big5"),
-                "shift-jis" | "shift_jis" => Some("ja_JP.SJIS"),
-                "euc-jp" => Some("ja_JP.EUC-JP"),
-                "euc-kr" => Some("ko_KR.EUC-KR"),
-                "koi8-r" => Some("ru_RU.KOI8-R"),
-                _ => None,
-            };
-            if let Some(locale) = explicit_locale {
-                cmd.env("LANG", locale);
-            } else {
-                let inherited_is_utf8 = std::env::var("LANG")
-                    .ok()
-                    .map(|v| {
-                        let lower = v.to_ascii_lowercase();
-                        lower.contains("utf-8") || lower.contains("utf8")
-                    })
-                    .unwrap_or(false);
-                if !inherited_is_utf8 {
-                    cmd.env("LANG", "en_US.UTF-8");
-                }
-            }
-        }
+        let charset_str = charset.unwrap_or_else(|| "UTF-8".to_string());
+        let mut cmd = shell_command(shell_name.as_deref(), &charset_str);
         if let Some(ref raw_env) = env_vars {
             for (k, v) in crate::ssh::parse_env_vars(raw_env) {
                 cmd.env(k, v);
