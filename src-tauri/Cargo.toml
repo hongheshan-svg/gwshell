@@ -63,7 +63,9 @@ iroh = "1.7"
 iroh-dns = "1.7"
 auto-launch = "0.6"
 netdev = "0.48"
-spake2 = "0.4"
+# The only release on the fixed curve25519-dalek (RUSTSEC-2026-0620); the
+# exchange itself is the same as in 0.4. Use 0.5 once it is out.
+spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 # x11rb backend: the default one links libxdo, a system library.
 enigo = { version = "0.6", default-features = false, features = ["x11rb"] }
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
