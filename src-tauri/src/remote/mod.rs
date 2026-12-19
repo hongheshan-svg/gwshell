@@ -5,10 +5,17 @@
 //! ever sending it, and `protocol` defines what crosses the connection.
 
 pub mod auth;
+pub mod awake;
 pub mod bulk;
 pub mod clipboard;
 pub mod host;
 pub mod link;
 pub mod manager;
+pub mod notes;
 pub mod protocol;
 pub mod rendezvous;
+pub mod servers;
+pub mod tunnel;
+pub mod unattended;
+pub mod visitors;
+pub mod wake;

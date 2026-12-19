@@ -1,16 +1,22 @@
 //! One controller's session on the host: streams video out, applies input.
 
 use super::audio::Packetizer;
+use super::gamepad::{self, Pads};
 use super::{
-    AudioStream, EncodedFrame, EncoderConfig, InputSink, Platform, VideoEvent, VideoStream,
+    AudioStream, EncodedFrame, EncoderConfig, InputSink, Note, Notes, Platform, VideoEvent,
+    VideoStream,
 };
-use crate::remote::bulk;
+use crate::remote::awake::Awake;
+use crate::remote::bulk::{self, Rights};
 use crate::remote::clipboard::{Clip, ClipboardSync};
 use crate::remote::link::{send_frame, Link};
 use crate::remote::protocol::{
-    read_message, write_message, Codec, Control, Cursor, Display, VideoHeader, MAX_CONTROL_LEN,
+    read_message, write_message, Codec, Control, Cursor, Display, PowerAction, Secret, StrokePart,
+    VideoHeader, MAX_CONTROL_LEN, MAX_VIEWS,
 };
-use iroh::endpoint::Connection;
+use crate::remote::wake;
+use iroh::endpoint::{Connection, ConnectionError};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc as sync_mpsc, Arc};
 use std::time::Duration;
@@ -45,13 +51,40 @@ fn fit(display: &Display, max_edge: u32) -> (u32, u32) {
     (even(display.width), even(display.height))
 }
 
+/// How one view's pictures get along on their way to the network.
+#[derive(Default)]
+struct Flow {
+    in_flight: AtomicU32,
+    skipped: AtomicU32,
+}
+
+/// What a capture produced, with the settings it was started with.
+struct Output {
+    view: u8,
+    flow: Arc<Flow>,
+    config: EncoderConfig,
+    event: VideoEvent,
+}
+
 enum Job {
-    StartVideo { display: u32, config: EncoderConfig },
-    Keyframe,
+    StartVideo {
+        view: u8,
+        display: u32,
+        config: EncoderConfig,
+        flow: Arc<Flow>,
+    },
+    StopVideo(u8),
+    Keyframe(u8),
+    Stroke(u8, StrokePart),
+    ClearStrokes,
     Audio(bool),
     Privacy(bool),
     Lock,
-    Bitrate(u32),
+    Unlock(Secret),
+    LockAtEnd(bool),
+    Silence(bool),
+    Power(PowerAction),
+    Bitrate(u8, u32),
     Input(Control),
 }
 
@@ -70,57 +103,115 @@ fn watch_cursor(platform: &dyn Platform, changes: &mpsc::Sender<Cursor>) {
     }
 }
 
+/// Report when the screen is locked or unlocked.
+fn watch_lock(platform: &dyn Platform, replies: &mpsc::UnboundedSender<Control>) {
+    let mut last = None;
+    while !replies.is_closed() {
+        let Some(on) = platform.locked() else { return };
+        if last != Some(on) {
+            last = Some(on);
+            let _ = replies.send(Control::Locked { on });
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// Owns the OS handles on a thread of its own: capture setup and input calls
 /// may block, and input must be applied in order.
 fn worker(
     platform: Arc<dyn Platform>,
     jobs: sync_mpsc::Receiver<Job>,
-    events: mpsc::UnboundedSender<VideoEvent>,
+    events: mpsc::UnboundedSender<Output>,
     replies: mpsc::UnboundedSender<Control>,
-    in_flight: Arc<AtomicU32>,
-    skipped: Arc<AtomicU32>,
+    notes: Option<Notes>,
     connection: Connection,
 ) {
-    let mut video: Option<Box<dyn VideoStream>> = None;
-    let mut input: Option<Box<dyn InputSink>> = None;
+    let mut videos: HashMap<u8, Box<dyn VideoStream>> = HashMap::new();
+    let mut inputs: HashMap<u8, Box<dyn InputSink>> = HashMap::new();
+    let mut shown: HashMap<u8, u32> = HashMap::new();
+    // The view the pointer is in. Keys and buttons go through its input, as
+    // each one knows only what it holds down itself.
+    let mut aimed = 0;
     let mut audio: Option<AudioStream> = None;
     let mut privacy: Option<Box<dyn Send>> = None;
+    let mut silence: Option<Box<dyn Send>> = None;
+    let mut lock_at_end = false;
+    let mut pads = Pads::new(gamepad::plug_in);
+    // A sleeping screen has no picture to send.
+    let _awake = Awake::start(true);
     for job in jobs {
         match job {
-            Job::StartVideo { display, config } => {
+            Job::StartVideo {
+                view,
+                display,
+                config,
+                flow,
+            } => {
                 // Release held keys and the old capture before replacing them.
-                drop(input.take());
-                drop(video.take());
-                let (gate_count, gate_skipped) = (in_flight.clone(), skipped.clone());
+                inputs.remove(&view);
+                videos.remove(&view);
+                shown.insert(view, display);
+                let gated = flow.clone();
                 let gate = Arc::new(move || {
-                    let open = gate_count.load(Ordering::Acquire) < MAX_IN_FLIGHT;
+                    let open = gated.in_flight.load(Ordering::Acquire) < MAX_IN_FLIGHT;
                     if !open {
-                        gate_skipped.fetch_add(1, Ordering::Relaxed);
+                        gated.skipped.fetch_add(1, Ordering::Relaxed);
                     }
                     open
                 });
-                let (events, sent) = (events.clone(), in_flight.clone());
+                let events = events.clone();
                 let sink = Arc::new(move |event| {
                     let is_frame = matches!(event, VideoEvent::Frame(_));
                     if is_frame {
-                        sent.fetch_add(1, Ordering::AcqRel);
+                        flow.in_flight.fetch_add(1, Ordering::AcqRel);
                     }
-                    if events.send(event).is_err() && is_frame {
-                        sent.fetch_sub(1, Ordering::AcqRel);
+                    let output = Output {
+                        view,
+                        flow: flow.clone(),
+                        config,
+                        event,
+                    };
+                    if events.send(output).is_err() && is_frame {
+                        flow.in_flight.fetch_sub(1, Ordering::AcqRel);
                     }
                 });
                 match platform.start_video(display, config, gate, sink) {
-                    Ok(stream) => video = Some(stream),
+                    Ok(stream) => {
+                        videos.insert(view, stream);
+                    }
                     Err(error) => {
                         let _ = replies.send(Control::Error { message: error });
                     }
                 }
                 // Viewing still works without input permission.
                 match platform.input(display) {
-                    Ok(sink) => input = Some(sink),
+                    Ok(sink) => {
+                        inputs.insert(view, sink);
+                    }
                     Err(error) => {
                         let _ = replies.send(Control::Error { message: error });
                     }
+                }
+            }
+            Job::StopVideo(view) => {
+                inputs.remove(&view);
+                videos.remove(&view);
+                shown.remove(&view);
+            }
+            Job::Stroke(view, part) => {
+                let (Some(notes), Some(&display)) = (&notes, shown.get(&view)) else {
+                    continue;
+                };
+                let drawn = platform
+                    .area(display)
+                    .and_then(|area| notes(Note::Stroke(display, area, part)));
+                if let Err(message) = drawn {
+                    let _ = replies.send(Control::Error { message });
+                }
+            }
+            Job::ClearStrokes => {
+                if let Some(notes) = &notes {
+                    let _ = notes(Note::Clear);
                 }
             }
             Job::Privacy(on) => {
@@ -138,6 +229,35 @@ fn worker(
                 let _ = replies.send(Control::Privacy {
                     on: privacy.is_some(),
                 });
+            }
+            Job::LockAtEnd(on) => lock_at_end = on,
+            Job::Silence(on) => {
+                drop(silence.take());
+                if on {
+                    match platform.silence() {
+                        Ok(muted) => silence = Some(muted),
+                        Err(error) => {
+                            let _ = replies.send(Control::Error { message: error });
+                        }
+                    }
+                }
+                let _ = replies.send(Control::Silence {
+                    on: silence.is_some(),
+                });
+            }
+            Job::Power(action) => {
+                // The system may first ask its user, so do not wait here.
+                let (platform, replies) = (platform.clone(), replies.clone());
+                std::thread::spawn(move || {
+                    if let Err(message) = platform.power(action) {
+                        let _ = replies.send(Control::Error { message });
+                    }
+                });
+            }
+            Job::Unlock(password) => {
+                if let Err(error) = platform.unlock(&password.0) {
+                    let _ = replies.send(Control::Error { message: error });
+                }
             }
             Job::Lock => {
                 if let Err(error) = platform.lock() {
@@ -163,21 +283,89 @@ fn worker(
                     }
                 }
             }
-            Job::Keyframe => {
-                if let Some(video) = &mut video {
+            Job::Keyframe(view) => {
+                if let Some(video) = videos.get_mut(&view) {
                     video.request_keyframe();
                 }
             }
-            Job::Bitrate(kbps) => {
-                if let Some(video) = &mut video {
+            Job::Bitrate(view, kbps) => {
+                if let Some(video) = videos.get_mut(&view) {
                     video.set_bitrate(kbps);
                 }
             }
+            Job::Input(Control::Gamepad { index, state }) => {
+                if let Err(message) = pads.update(index, &state) {
+                    let _ = replies.send(Control::Error { message });
+                }
+            }
+            Job::Input(Control::GamepadGone { index }) => pads.unplug(index),
             Job::Input(message) => {
-                if let Some(input) = &mut input {
+                if message == Control::ReleaseAll {
+                    pads.release();
+                }
+                if let Control::MouseMove { view, .. } = message {
+                    if view != aimed && inputs.contains_key(&view) {
+                        if let Some(left) = inputs.get_mut(&aimed) {
+                            let _ = left.apply(&Control::ReleaseAll);
+                        }
+                        aimed = view;
+                    }
+                    if view != aimed {
+                        continue;
+                    }
+                }
+                if !inputs.contains_key(&aimed) {
+                    // That view is gone; any other one will do for the keys.
+                    aimed = inputs.keys().copied().min().unwrap_or(0);
+                }
+                if let Some(input) = inputs.get_mut(&aimed) {
                     let _ = input.apply(&message);
                 }
             }
+        }
+    }
+    // Keys the controller still held would spoil the shortcut on a Mac.
+    drop(inputs);
+    if let Some(notes) = &notes {
+        let _ = notes(Note::Clear);
+    }
+    if lock_at_end {
+        // Before the privacy screen goes, or others get a glimpse.
+        if let Err(error) = platform.lock() {
+            eprintln!("The screen could not be locked: {error}");
+        }
+    }
+}
+
+/// One picture on its way to the controller.
+struct View {
+    kbps: u32,
+    ceiling: u32,
+    flow: Arc<Flow>,
+    sequence: u32,
+    frames: mpsc::UnboundedSender<(VideoHeader, Vec<u8>, Arc<Flow>)>,
+}
+
+impl View {
+    /// Each view sends on its own, so a large frame of one holds up no other.
+    fn new(connection: &Connection) -> Self {
+        let (frames, mut queue) = mpsc::unbounded_channel::<(VideoHeader, Vec<u8>, Arc<Flow>)>();
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            while let Some((header, data, flow)) = queue.recv().await {
+                let result = send_frame(&connection, &header, &data).await;
+                flow.in_flight.fetch_sub(1, Ordering::AcqRel);
+                if result.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            kbps: 0,
+            ceiling: MAX_BITRATE_KBPS,
+            flow: Arc::default(),
+            sequence: 0,
+            frames,
         }
     }
 }
@@ -187,8 +375,10 @@ pub async fn run(
     link: Link,
     platform: Arc<dyn Platform>,
     clipboard: Option<ClipboardSync>,
-    allow_files: bool,
+    rights: Rights,
+    notes: Option<Notes>,
 ) -> Result<(), String> {
+    let allow_files = rights.files;
     let mut clipboard = clipboard;
     let Link {
         connection,
@@ -200,11 +390,11 @@ pub async fn run(
     let displays = tokio::task::spawn_blocking(move || {
         // Finding out about HEVC may take a trial run of the encoder.
         let displays = listing.displays()?;
-        Ok::<_, String>((displays, listing.supports_hevc()))
+        Ok::<_, String>((displays, listing.supports_hevc(), wake::own_addresses()))
     })
     .await
     .map_err(|e| e.to_string())?;
-    let (displays, hevc_available) = match displays {
+    let (displays, hevc_available, wake) = match displays {
         Ok(found) => found,
         Err(message) => {
             let notice = Control::Error {
@@ -221,11 +411,13 @@ pub async fn run(
     let listing = Control::Displays {
         displays: displays.clone(),
         os: std::env::consts::OS.into(),
+        wake,
+        unattended: super::UNATTENDED.load(Ordering::Acquire),
+        shell: rights.shell,
+        notes: notes.is_some(),
     };
     write_message(&mut control_tx, &listing).await?;
 
-    let in_flight = Arc::new(AtomicU32::new(0));
-    let skipped = Arc::new(AtomicU32::new(0));
     let (jobs, job_rx) = sync_mpsc::channel();
     let (event_tx, mut events) = mpsc::unbounded_channel();
     let (reply_tx, mut replies) = mpsc::unbounded_channel();
@@ -236,7 +428,11 @@ pub async fn run(
         .name("remote-cursor".into())
         .spawn(move || watch_cursor(&*pointer, &cursor_tx))
         .map_err(|e| e.to_string())?;
-    let (worker_in_flight, worker_skipped) = (in_flight.clone(), skipped.clone());
+    let (screen, changes) = (platform.clone(), reply_tx.clone());
+    std::thread::Builder::new()
+        .name("remote-lock".into())
+        .spawn(move || watch_lock(&*screen, &changes))
+        .map_err(|e| e.to_string())?;
     let worker_connection = connection.clone();
     std::thread::Builder::new()
         .name("remote-host".into())
@@ -246,8 +442,7 @@ pub async fn run(
                 job_rx,
                 event_tx,
                 reply_tx,
-                worker_in_flight,
-                worker_skipped,
+                notes,
                 worker_connection,
             )
         })
@@ -263,32 +458,18 @@ pub async fn run(
         }
     });
 
-    let (frame_tx, mut frames) = mpsc::unbounded_channel::<(VideoHeader, Vec<u8>)>();
-    let (video_connection, sent) = (connection.clone(), in_flight.clone());
-    let sender = tokio::spawn(async move {
-        while let Some((header, data)) = frames.recv().await {
-            let result = send_frame(&video_connection, &header, &data).await;
-            sent.fetch_sub(1, Ordering::AcqRel);
-            if result.is_err() {
-                break;
-            }
-        }
-    });
-
     let inbox = clipboard.as_ref().map(ClipboardSync::inbox);
-    let transfers = tokio::spawn(bulk::serve(connection.clone(), allow_files, inbox.clone()));
+    let transfers = tokio::spawn(bulk::serve(connection.clone(), rights, inbox.clone()));
 
-    let mut current: Option<EncoderConfig> = None;
-    let mut ceiling = MAX_BITRATE_KBPS;
-    let mut sequence = 0u32;
+    let mut views: HashMap<u8, View> = HashMap::new();
     let mut adapt = tokio::time::interval(ADAPT_INTERVAL);
     let result = loop {
         tokio::select! {
             message = messages.recv() => {
                 let Some(message) = message else { break Ok(()) };
                 match message {
-                    Control::StartVideo { display, max_fps, max_bitrate_kbps, max_edge, hevc } => {
-                        let Some(target) = displays.iter().find(|d| d.id == display) else {
+                    Control::StartVideo { view, display, max_fps, max_bitrate_kbps, max_edge, hevc } => {
+                        let Some(target) = displays.iter().find(|d| d.id == display && view < MAX_VIEWS) else {
                             let notice = Control::Error { message: "unknown display".into() };
                             if let Err(e) = write_message(&mut control_tx, &notice).await {
                                 break Err(e);
@@ -296,7 +477,7 @@ pub async fn run(
                             continue;
                         };
                         let (width, height) = fit(target, max_edge);
-                        ceiling = max_bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+                        let ceiling = max_bitrate_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
                         let config = EncoderConfig {
                             codec: if hevc && hevc_available { Codec::Hevc } else { Codec::H264 },
                             width,
@@ -304,11 +485,26 @@ pub async fn run(
                             fps: max_fps.clamp(1, 240),
                             bitrate_kbps: ceiling,
                         };
-                        current = Some(config);
-                        let _ = jobs.send(Job::StartVideo { display, config });
+                        let flow = Arc::new(Flow::default());
+                        // Kept if it exists: its numbering goes on.
+                        let entry = views.entry(view).or_insert_with(|| View::new(&connection));
+                        entry.kbps = ceiling;
+                        entry.ceiling = ceiling;
+                        entry.flow = flow.clone();
+                        let _ = jobs.send(Job::StartVideo { view, display, config, flow });
                     }
-                    Control::RequestKeyframe => {
-                        let _ = jobs.send(Job::Keyframe);
+                    Control::StopVideo { view } => {
+                        views.remove(&view);
+                        let _ = jobs.send(Job::StopVideo(view));
+                    }
+                    Control::RequestKeyframe { view } => {
+                        let _ = jobs.send(Job::Keyframe(view));
+                    }
+                    Control::Stroke { view, part } => {
+                        let _ = jobs.send(Job::Stroke(view, part));
+                    }
+                    Control::ClearStrokes => {
+                        let _ = jobs.send(Job::ClearStrokes);
                     }
                     Control::ClipboardFiles { files } => {
                         if let Some(inbox) = inbox.as_ref().filter(|_| allow_files) {
@@ -322,6 +518,19 @@ pub async fn run(
                     Control::Lock => {
                         let _ = jobs.send(Job::Lock);
                     }
+                    Control::Unlock { password } => {
+                        let _ = jobs.send(Job::Unlock(password));
+                    }
+                    Control::LockAtEnd { on } => {
+                        let _ = jobs.send(Job::LockAtEnd(on));
+                    }
+                    Control::Silence { on } => {
+                        let _ = jobs.send(Job::Silence(on));
+                    }
+                    Control::Power { action } => {
+                        let _ = jobs.send(Job::Power(action));
+                    }
+                    Control::Unknown => {}
                     Control::SetAudio { on } => {
                         let _ = jobs.send(Job::Audio(on));
                     }
@@ -341,22 +550,24 @@ pub async fn run(
                 }
             }
             event = events.recv() => match event {
-                Some(VideoEvent::Frame(EncodedFrame { codec, data, keyframe, capture_us })) => {
-                    let Some(config) = current else { continue };
+                Some(Output { view, flow, config, event: VideoEvent::Frame(frame) }) => {
+                    let EncodedFrame { codec, data, keyframe, capture_us } = frame;
+                    let Some(target) = views.get_mut(&view) else { continue };
                     let header = VideoHeader {
+                        view,
                         codec,
                         keyframe,
-                        sequence,
+                        sequence: target.sequence,
                         capture_us,
                         width: config.width as u16,
                         height: config.height as u16,
                     };
-                    sequence = sequence.wrapping_add(1);
-                    if frame_tx.send((header, data)).is_err() {
+                    target.sequence = target.sequence.wrapping_add(1);
+                    if target.frames.send((header, data, flow)).is_err() {
                         break Err("the video stream closed".into());
                     }
                 }
-                Some(VideoEvent::Stopped(message)) => {
+                Some(Output { event: VideoEvent::Stopped(message), .. }) => {
                     if let Err(e) = write_message(&mut control_tx, &Control::Error { message }).await {
                         break Err(e);
                     }
@@ -398,19 +609,28 @@ pub async fn run(
                 }
             },
             _ = adapt.tick() => {
-                let Some(config) = &mut current else { continue };
-                let next = next_bitrate(config.bitrate_kbps, skipped.swap(0, Ordering::Relaxed), ceiling);
-                if next != config.bitrate_kbps {
-                    config.bitrate_kbps = next;
-                    let _ = jobs.send(Job::Bitrate(next));
+                for (id, view) in &mut views {
+                    let skipped = view.flow.skipped.swap(0, Ordering::Relaxed);
+                    let next = next_bitrate(view.kbps, skipped, view.ceiling);
+                    if next != view.kbps {
+                        view.kbps = next;
+                        let _ = jobs.send(Job::Bitrate(*id, next));
+                    }
                 }
             }
             _ = connection.closed() => break Ok(()),
         }
     };
+    if matches!(
+        connection.close_reason(),
+        Some(ConnectionError::LocallyClosed)
+    ) {
+        // Ended from this side: its user is here, or the same controller is
+        // already coming back.
+        let _ = jobs.send(Job::LockAtEnd(false));
+    }
     reader.abort();
     transfers.abort();
-    sender.abort();
     connection.close(0u32.into(), b"session ended");
     // Dropping `jobs` ends the worker, which stops the capture and lifts any
     // key or button the controller still held.
@@ -420,6 +640,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::host::input::DisplayArea;
     use crate::remote::link::{receive_frame, tests::connected_pair};
     use crate::remote::protocol::MouseButton;
     use parking_lot::Mutex;
@@ -429,6 +650,7 @@ mod tests {
         applied: Arc<Mutex<Vec<Control>>>,
         bitrates: Arc<Mutex<Vec<u32>>>,
         denied: bool,
+        locked: Arc<std::sync::atomic::AtomicBool>,
     }
     struct FakeVideo {
         sink: super::super::VideoSink,
@@ -493,6 +715,64 @@ mod tests {
         fn input(&self, _display: u32) -> Result<Box<dyn InputSink>, String> {
             Ok(Box::new(FakeInput(self.applied.clone())))
         }
+        fn area(&self, _display: u32) -> Result<DisplayArea, String> {
+            Ok(DisplayArea {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 50.0,
+            })
+        }
+        fn lock(&self) -> Result<(), String> {
+            self.locked.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_screen_locks_when_the_connection_goes_away() {
+        for (asked, by_host) in [(false, false), (true, false), (true, true)] {
+            let wanted = asked && !by_host;
+            let (mut controller, host, _endpoints) = connected_pair().await;
+            let platform = FakePlatform::default();
+            let locked = platform.locked.clone();
+            let host_connection = host.connection.clone();
+            let running =
+                tokio::spawn(run(host, Arc::new(platform), None, Rights::default(), None));
+            for message in [
+                Control::LockAtEnd { on: true },
+                Control::LockAtEnd { on: asked },
+                Control::Ping { sent_us: 1 },
+            ] {
+                write_message(&mut controller.control_tx, &message)
+                    .await
+                    .unwrap();
+            }
+            loop {
+                let answer: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
+                    .await
+                    .unwrap();
+                if answer == (Control::Pong { sent_us: 1 }) {
+                    break;
+                }
+            }
+            assert!(!locked.load(Ordering::Acquire));
+            let closing = if by_host {
+                &host_connection
+            } else {
+                &controller.connection
+            };
+            closing.close(0u32.into(), b"gone");
+            running.await.unwrap().unwrap();
+            // The worker finishes on a thread of its own.
+            for _ in 0..100 {
+                if locked.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(if wanted { 50 } else { 5 })).await;
+            }
+            assert_eq!(locked.load(Ordering::Acquire), wanted);
+        }
     }
 
     #[tokio::test]
@@ -500,7 +780,7 @@ mod tests {
         let (mut controller, host, _endpoints) = connected_pair().await;
         let platform = FakePlatform::default();
         let applied = platform.applied.clone();
-        let running = tokio::spawn(run(host, Arc::new(platform), None, false));
+        let running = tokio::spawn(run(host, Arc::new(platform), None, Rights::default(), None));
 
         let listing: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
             .await
@@ -508,7 +788,11 @@ mod tests {
         assert!(matches!(listing, Control::Displays { displays, .. } if displays[0].id == 7));
 
         let inputs = [
-            Control::MouseMove { x: 0.5, y: 0.5 },
+            Control::MouseMove {
+                view: 0,
+                x: 0.5,
+                y: 0.5,
+            },
             Control::MouseButton {
                 button: MouseButton::Left,
                 down: true,
@@ -519,6 +803,7 @@ mod tests {
             },
         ];
         let start = Control::StartVideo {
+            view: 0,
             display: 7,
             max_fps: 60,
             max_bitrate_kbps: 20_000,
@@ -533,9 +818,12 @@ mod tests {
                 .await
                 .unwrap();
         }
-        write_message(&mut controller.control_tx, &Control::RequestKeyframe)
-            .await
-            .unwrap();
+        write_message(
+            &mut controller.control_tx,
+            &Control::RequestKeyframe { view: 0 },
+        )
+        .await
+        .unwrap();
 
         for (sequence, keyframe) in [(0, true), (1, false), (2, true)] {
             let frame = receive_frame(&controller.connection).await.unwrap();
@@ -560,13 +848,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn views_run_side_by_side() {
+        let (mut controller, host, _endpoints) = connected_pair().await;
+        let platform = FakePlatform::default();
+        let applied = platform.applied.clone();
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        let seen = noted.clone();
+        let notes: Notes = Arc::new(move |note| {
+            seen.lock().push(match note {
+                Note::Stroke(display, area, part) => Some((display, area.width, part.id)),
+                Note::Clear => None,
+            });
+            Ok(())
+        });
+        let rights = Rights::default();
+        let running = tokio::spawn(run(host, Arc::new(platform), None, rights, Some(notes)));
+        let start = |view, max_edge| Control::StartVideo {
+            view,
+            display: 7,
+            max_fps: 60,
+            max_bitrate_kbps: 20_000,
+            max_edge,
+            hevc: true,
+        };
+        let aim = |view| Control::MouseMove {
+            view,
+            x: 0.5,
+            y: 0.5,
+        };
+        let stroke = |view| Control::Stroke {
+            view,
+            part: StrokePart {
+                id: 9,
+                color: 0,
+                width: 0.01,
+                points: vec![[0.5, 0.5]],
+            },
+        };
+        let space = |down| Control::Key {
+            code: "Space".into(),
+            down,
+        };
+        for message in [
+            start(0, 1920),
+            start(3, 1280),
+            // Refused: there is no such view.
+            start(MAX_VIEWS, 0),
+            aim(0),
+            space(true),
+            aim(3),
+            // Not started, so there is nowhere to point at.
+            aim(5),
+            stroke(3),
+            stroke(5),
+            Control::RequestKeyframe { view: 3 },
+            Control::StopVideo { view: 3 },
+            space(false),
+            Control::RequestKeyframe { view: 3 },
+            Control::RequestKeyframe { view: 0 },
+        ] {
+            write_message(&mut controller.control_tx, &message)
+                .await
+                .unwrap();
+        }
+        let mut main = Vec::new();
+        let mut side = Vec::new();
+        while main.len() < 3 {
+            let frame = receive_frame(&controller.connection).await.unwrap();
+            let header = VideoHeader::decode(&frame).unwrap();
+            let (list, width) = match header.view {
+                0 => (&mut main, 1920),
+                3 => (&mut side, 1280),
+                other => panic!("view {other}"),
+            };
+            assert_eq!(header.width, width);
+            list.push(header.sequence);
+        }
+        // Streams may overtake each other, and stopping drops what is left.
+        main.sort();
+        assert_eq!(main, [0, 1, 2]);
+        assert!(side.len() <= 3, "{side:?}");
+        let expected = [
+            aim(0),
+            space(true),
+            // Nothing stays pressed in the view the pointer has left.
+            Control::ReleaseAll,
+            aim(3),
+            space(false),
+        ];
+        assert_eq!(*applied.lock(), expected);
+
+        controller.connection.close(0u32.into(), b"bye");
+        running.await.unwrap().unwrap();
+        for _ in 0..100 {
+            if noted.lock().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Whatever was drawn goes away with the session.
+        assert_eq!(*noted.lock(), [Some((7, 100.0, 9)), None]);
+    }
+
+    #[tokio::test]
     async fn a_host_that_cannot_capture_says_why() {
         let (mut controller, host, _endpoints) = connected_pair().await;
         let platform = FakePlatform {
             denied: true,
             ..Default::default()
         };
-        tokio::spawn(run(host, Arc::new(platform), None, false));
+        tokio::spawn(run(host, Arc::new(platform), None, Rights::default(), None));
         let message: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
             .await
             .unwrap();

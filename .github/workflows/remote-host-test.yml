@@ -50,6 +50,20 @@ jobs:
           cargo test --lib live_host -- --ignored --nocapture --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --lib windows_encoder -- --ignored --nocapture
+      # Last, as a failure may leave the screen locked.
+      - name: Unattended service (Windows)
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: |
+          cargo build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:GWSHELL_EXE = "$PWD\target\debug\gwshell.exe"
+          # This machine is thrown away: give its user a password to unlock with.
+          $env:GWSHELL_TEST_PASSWORD = "Gw1!" + [guid]::NewGuid().ToString("N").Substring(0, 10)
+          Write-Output "::add-mask::$env:GWSHELL_TEST_PASSWORD"
+          net user $env:USERNAME $env:GWSHELL_TEST_PASSWORD
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --lib controls_the_lock_screen -- --ignored --nocapture
       - name: Live test (Linux)
         if: runner.os == 'Linux'
         working-directory: src-tauri

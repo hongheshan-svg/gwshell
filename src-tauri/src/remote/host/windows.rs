@@ -2,6 +2,7 @@
 
 use super::input::{DisplayArea, Injector};
 use super::software::{self, Controls, Grabber, Picture};
+use super::windows_desktop::follow;
 use super::windows_encoder::{self, Encoder, Source};
 use super::{
     AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, VideoEvent, VideoSink,
@@ -12,9 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::w;
+use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -22,7 +24,12 @@ use windows::Win32::Media::Audio::{
     WAVE_FORMAT_PCM,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SESSION,
+    WTS_SESSIONSTATE_LOCK,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemServices::SS_BLACKRECT;
@@ -72,6 +79,7 @@ struct DxgiGrabber {
 
 impl DxgiGrabber {
     fn open(id: u32) -> Result<DxgiDuplicationApi, String> {
+        follow();
         DxgiDuplicationApi::new_options(monitor(id)?, &[DxgiDuplicationFormat::Bgra8])
             .map_err(|e| e.to_string())
     }
@@ -430,13 +438,120 @@ unsafe fn draw_curtain() -> windows::core::Result<HWND> {
     }
 }
 
+/// The mute switch of the default speakers, put back as it was.
+struct Muted {
+    /// The device, as the default may change meanwhile.
+    device: String,
+}
+
+fn volume_of(device: Option<&str>) -> windows::core::Result<(IAudioEndpointVolume, String)> {
+    // SAFETY: COM is initialised by `with_com`; every pointer is checked by
+    // the bindings, and the id string is freed after being copied.
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = match device {
+            Some(id) => devices.GetDevice(&HSTRING::from(id))?,
+            None => devices.GetDefaultAudioEndpoint(eRender, eConsole)?,
+        };
+        let raw = device.GetId()?;
+        let id = raw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(raw.as_ptr().cast()));
+        Ok((device.Activate(CLSCTX_ALL, None)?, id))
+    }
+}
+
+/// COM on a thread of its own, so nothing has to outlive it.
+fn with_com<T: Send>(work: impl FnOnce() -> windows::core::Result<T> + Send) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // SAFETY: balanced on this short-lived thread; all interfaces
+                // are released when `work` returns.
+                unsafe {
+                    CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                    let result = work();
+                    CoUninitialize();
+                    result
+                }
+            })
+            .join()
+            .map_err(|_| "no_silence".to_string())?
+            .map_err(|_| "no_silence".to_string())
+    })
+}
+
+impl Muted {
+    /// None if the user had already muted the sound.
+    fn start() -> Result<Option<Self>, String> {
+        with_com(|| {
+            let (volume, device) = volume_of(None)?;
+            // SAFETY: plain calls on a live interface.
+            unsafe {
+                if volume.GetMute()?.as_bool() {
+                    return Ok(None);
+                }
+                volume.SetMute(true, std::ptr::null())?;
+            }
+            Ok(Some(Self { device }))
+        })
+    }
+}
+
+impl Drop for Muted {
+    fn drop(&mut self) {
+        let _ = with_com(|| {
+            let (volume, _) = volume_of(Some(&self.device))?;
+            // SAFETY: a plain call on a live interface.
+            unsafe { volume.SetMute(false, std::ptr::null()) }
+        });
+    }
+}
+
 impl Platform for WindowsPlatform {
+    fn silence(&self) -> Result<Box<dyn Send>, String> {
+        Ok(Box::new(Muted::start()?))
+    }
+
     fn privacy_screen(&self) -> Result<Box<dyn Send>, String> {
         Ok(Box::new(Curtain::start()?))
     }
 
     fn cursor(&self) -> Option<Cursor> {
+        follow();
         system_cursor()
+    }
+
+    fn locked(&self) -> Option<bool> {
+        let mut info = PWSTR::null();
+        let mut size = 0;
+        // SAFETY: on success `info` points to a WTSINFOEXW, checked by size,
+        // which is read before it is freed.
+        unsafe {
+            WTSQuerySessionInformationW(
+                None,
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut info,
+                &mut size,
+            )
+            .ok()?;
+            let found = (size as usize >= size_of::<WTSINFOEXW>()).then(|| {
+                let info = &*info.0.cast::<WTSINFOEXW>();
+                let session = &info.Data.WTSInfoExLevel1;
+                // Nobody signed in yet: that screen wants a password as well.
+                session.UserName[0] == 0 || session.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+            });
+            WTSFreeMemory(info.0.cast());
+            found
+        }
+    }
+
+    fn unlock(&self, password: &str) -> Result<(), String> {
+        // Windows keeps programs of the user away from its sign-in screen.
+        if !super::UNATTENDED.load(Ordering::Acquire) {
+            return Err("needs_unattended".into());
+        }
+        super::type_password(self, password, Duration::from_millis(1500))
     }
 
     fn lock(&self) -> Result<(), String> {
@@ -502,6 +617,10 @@ impl Platform for WindowsPlatform {
         Ok(Box::new(Injector::new(area(monitor(display)?)?)?))
     }
 
+    fn area(&self, display: u32) -> Result<DisplayArea, String> {
+        area(monitor(display)?)
+    }
+
     fn start_audio(&self, sink: AudioSink) -> Result<AudioStream, String> {
         Ok(Box::new(Loopback::start(sink)?))
     }
@@ -509,6 +628,7 @@ impl Platform for WindowsPlatform {
 
 impl InputSink for Injector {
     fn apply(&mut self, message: &Control) -> Result<(), String> {
+        follow();
         Injector::apply(self, message)
     }
 }

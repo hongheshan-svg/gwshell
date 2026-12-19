@@ -2,7 +2,14 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import type { TranslationKeys } from '../../i18n';
 import { Row, SectionTitle, Toggle } from './SettingsControls';
+
+const SERVICE_ERRORS: Record<string, TranslationKeys> = {
+  elevation_declined: 'remote_unattended_declined',
+  service_setup_failed: 'remote_unattended_failed',
+  password_looks_temporary: 'remote_host_password_digits',
+};
 
 interface HostStatus {
   enabled: boolean;
@@ -10,11 +17,95 @@ interface HostStatus {
   password: string;
   sync_clipboard: boolean;
   allow_files: boolean;
+  allow_shell: boolean;
+  keep_awake: boolean;
   error: string | null;
   controller: string | null;
   permissions: { screen: boolean; input: boolean };
   supported: boolean;
+  unattended: boolean;
+  temporary: boolean;
+  ask_first: boolean;
+  temporary_password: string | null;
+  service: { supported: boolean; installed: boolean; running: boolean; outdated: boolean };
 }
+
+type HostOptions = Pick<
+  HostStatus,
+  | 'enabled'
+  | 'sync_clipboard'
+  | 'allow_files'
+  | 'allow_shell'
+  | 'keep_awake'
+  | 'unattended'
+  | 'temporary'
+  | 'ask_first'
+>;
+
+interface Servers {
+  relay: string;
+  lookup: string;
+  proxy: string;
+}
+
+/** Both computers need the same servers here. */
+const RemoteServers: React.FC = () => {
+  const { t } = useTranslation();
+  const [servers, setServers] = useState<Servers | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    invoke<Servers | null>('remote_servers')
+      .then(setServers)
+      .catch((e) => setMessage(String(e)));
+  }, []);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      await invoke('remote_set_servers', { servers });
+      setMessage(t('remote_servers_saved'));
+    } catch (e) {
+      const error = String(e);
+      if (error === 'bad_server_address') setMessage(t('remote_servers_bad'));
+      else if (error === 'bad_proxy_address') setMessage(t('remote_proxy_bad'));
+      else setMessage(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!servers) return null;
+  const field = (key: keyof Servers) => (
+    <input
+      className="settings-input"
+      style={{ width: 260 }}
+      placeholder={key === 'proxy' ? t('remote_proxy_none') : t('remote_servers_public')}
+      value={servers[key]}
+      onChange={(e) => setServers({ ...servers, [key]: e.target.value })}
+    />
+  );
+  return (
+    <>
+      <SectionTitle>{t('remote_servers_title')}</SectionTitle>
+      <Row label={t('remote_servers_relay')} desc={t('remote_servers_relay_desc')}>
+        {field('relay')}
+      </Row>
+      <Row label={t('remote_servers_lookup')} desc={t('remote_servers_lookup_desc')}>
+        {field('lookup')}
+      </Row>
+      <Row label={t('remote_proxy')} desc={t('remote_proxy_desc')}>
+        {field('proxy')}
+      </Row>
+      <Row label={t('remote_servers_apply')} desc={message ?? t('remote_servers_apply_desc')}>
+        <button type="button" className="btn" disabled={busy} onClick={() => void save()}>
+          {t('ssh_save')}
+        </button>
+      </Row>
+    </>
+  );
+};
 
 /** Lets other devices control this computer. Off until the user turns it on. */
 export const RemoteHostSection: React.FC = () => {
@@ -45,7 +136,8 @@ export const RemoteHostSection: React.FC = () => {
     try {
       await work();
     } catch (e) {
-      setError(String(e));
+      const code = String(e);
+      setError(SERVICE_ERRORS[code] ? t(SERVICE_ERRORS[code]) : code);
     } finally {
       setBusy(false);
       refresh();
@@ -54,23 +146,32 @@ export const RemoteHostSection: React.FC = () => {
 
   if (!status) return error ? <div className="settings-desc">{error}</div> : null;
 
-  const configure = (
-    patch: Partial<{
-      enabled: boolean;
-      password: string;
-      syncClipboard: boolean;
-      allowFiles: boolean;
-    }>,
-  ) =>
-    run(() =>
-      invoke('remote_host_configure', {
-        enabled: status.enabled,
-        password: null,
-        syncClipboard: status.sync_clipboard,
-        allowFiles: status.allow_files,
-        ...patch,
-      }),
-    );
+  const configure = (patch: Partial<HostOptions>, newPassword: string | null = null) => {
+    const { enabled, sync_clipboard, allow_files, allow_shell, keep_awake, unattended } = status;
+    const { temporary, ask_first } = status;
+    const options: HostOptions = {
+      enabled,
+      sync_clipboard,
+      allow_files,
+      allow_shell,
+      keep_awake,
+      unattended,
+      temporary,
+      ask_first,
+      ...patch,
+    };
+    return run(() => invoke('remote_host_configure', { options, password: newPassword }));
+  };
+  const option = (name: keyof HostOptions, label: TranslationKeys, desc: TranslationKeys) => (
+    <Row label={t(label)} desc={t(desc)}>
+      <Toggle
+        value={status[name]}
+        onChange={(on) => {
+          if (!busy) void configure({ [name]: on });
+        }}
+      />
+    </Row>
+  );
   const missing = !status.permissions.screen || !status.permissions.input;
 
   return (
@@ -79,14 +180,7 @@ export const RemoteHostSection: React.FC = () => {
       {!status.supported && <div className="settings-desc">{t('remote_host_unsupported')}</div>}
       {status.supported && (
         <>
-          <Row label={t('remote_host_enable')} desc={t('remote_host_enable_desc')}>
-            <Toggle
-              value={status.enabled}
-              onChange={(enabled) => {
-                if (!busy) void configure({ enabled });
-              }}
-            />
-          </Row>
+          {option('enabled', 'remote_host_enable', 'remote_host_enable_desc')}
           <Row label={t('remote_code')}>
             <code style={{ fontSize: 16, userSelect: 'text' }}>
               {status.code.replace(/(\d{3})(?=\d)/g, '$1 ')}
@@ -117,29 +211,60 @@ export const RemoteHostSection: React.FC = () => {
               style={{ marginLeft: 8 }}
               disabled={busy || [...password].length < 8}
               onClick={() => {
-                void configure({ password });
+                void configure({}, password);
                 setPassword('');
               }}
             >
               {t('ssh_save')}
             </button>
           </Row>
-          <Row label={t('remote_host_clipboard')} desc={t('remote_host_clipboard_desc')}>
-            <Toggle
-              value={status.sync_clipboard}
-              onChange={(syncClipboard) => {
-                if (!busy) void configure({ syncClipboard });
-              }}
-            />
-          </Row>
-          <Row label={t('remote_host_files')} desc={t('remote_host_files_desc')}>
-            <Toggle
-              value={status.allow_files}
-              onChange={(allowFiles) => {
-                if (!busy) void configure({ allowFiles });
-              }}
-            />
-          </Row>
+          {!status.unattended && (
+            <>
+              {option('temporary', 'remote_host_temporary', 'remote_host_temporary_desc')}
+              {status.temporary_password && (
+                <Row label={t('remote_host_code')} desc={t('remote_host_code_desc')}>
+                  <code style={{ fontSize: 16, userSelect: 'text' }}>
+                    {status.temporary_password}
+                  </code>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ marginLeft: 8 }}
+                    disabled={busy}
+                    onClick={() => void run(() => invoke('remote_host_renew_code'))}
+                  >
+                    {t('remote_host_code_renew')}
+                  </button>
+                </Row>
+              )}
+              {option('ask_first', 'remote_host_ask', 'remote_host_ask_desc')}
+            </>
+          )}
+          {option('sync_clipboard', 'remote_host_clipboard', 'remote_host_clipboard_desc')}
+          {option('allow_files', 'remote_host_files', 'remote_host_files_desc')}
+          {option('allow_shell', 'remote_host_shell', 'remote_host_shell_desc')}
+          {option('keep_awake', 'remote_host_awake', 'remote_host_awake_desc')}
+          {status.service.supported && (
+            <Row label={t('remote_unattended')} desc={t('remote_unattended_desc')}>
+              {status.service.installed && (status.service.outdated || !status.service.running) && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ marginRight: 8 }}
+                  disabled={busy}
+                  onClick={() => void configure({})}
+                >
+                  {t('remote_unattended_repair')}
+                </button>
+              )}
+              <Toggle
+                value={status.unattended}
+                onChange={(unattended) => {
+                  if (!busy) void configure({ unattended });
+                }}
+              />
+            </Row>
+          )}
           {missing && (
             <Row label={t('remote_host_permissions')} desc={t('remote_host_permissions_desc')}>
               <button
@@ -170,6 +295,7 @@ export const RemoteHostSection: React.FC = () => {
           {error ?? status.error}
         </div>
       )}
+      <RemoteServers />
     </>
   );
 };

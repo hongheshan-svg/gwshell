@@ -60,7 +60,7 @@ The `Database::migrate_to_v001_baseline` helper in `database.rs` handles the one
 
 ## Architecture notes (not obvious from filenames)
 
-- **IPC contract**: frontend `invoke(name)` ↔ backend `#[tauri::command] fn name` registered in `lib.rs` `generate_handler!`. Backend pushes events: `pty-data-{id}`, `ssh-data-{id}`, `serial-data-{id}`, `*-exit-{id}`, `sftp-progress-{id}`, `server-metrics-{id}`, `remote-event-{id}`, `remote-exit-{id}`.
+- **IPC contract**: frontend `invoke(name)` ↔ backend `#[tauri::command] fn name` registered in `lib.rs` `generate_handler!`. Backend pushes events: `pty-data-{id}`, `ssh-data-{id}`, `serial-data-{id}`, `*-exit-{id}`, `sftp-progress-{id}`, `server-metrics-{id}`, `remote-event-{id}`, `remote-exit-{id}`, `remote-windows-{id}`, `remote-note-{display}`.
 - **`components/Terminal/TerminalView.tsx`**: xterm instances live in module-level maps outside React so they survive re-renders and split changes. Invariant: only one listener set per tab id — call `cleanupTabListeners()` before re-attaching, or you get duplicate listeners.
 - **Split-pane**: `splitCount` ∈ {1,2,4,6,8} (1×1, 2×1, 2×2, 2×3, 2×4). Pure slot helpers in `src/lib/splitLayout.ts` (`buildSplitPanes`/`clearSlot`/`fillFirstEmpty`). Split state is session-only, not persisted.
 - **Session types**: `ssh | localshell | docker | serial | remotedesktop`. SFTP is a side panel on an SSH tab, not a session type. Terminal tabs are reorderable via `@dnd-kit`; the asset-list home tab is pinned first.

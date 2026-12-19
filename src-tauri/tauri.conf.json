@@ -12,7 +12,7 @@
     "macOSPrivateApi": true,
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://localhost:1420 http://127.0.0.1:1420 ws://localhost:1420 ws://127.0.0.1:1420",
-      "capabilities": ["default"]
+      "capabilities": ["default", "remote-windows"]
     }
   },
   "bundle": {
@@ -28,6 +28,7 @@
     ],
     "windows": {
       "nsis": {
+        "installerHooks": "./installer-hooks.nsh",
         "installMode": "both",
         "displayLanguageSelector": true,
         "languages": ["SimpChinese", "English"]

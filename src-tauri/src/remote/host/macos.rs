@@ -131,13 +131,68 @@ impl Drop for Blackout {
     }
 }
 
+fn volume_script(script: &str) -> Result<String, String> {
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("no_silence".into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The mute switch, put back unless the user had already muted the sound.
+struct Muted(bool);
+
+impl Muted {
+    fn start() -> Result<Self, String> {
+        // Some outputs, such as HDMI screens, have no switch: "missing value".
+        let before = volume_script("output muted of (get volume settings)")?;
+        match before.as_str() {
+            "true" => Ok(Self(false)),
+            "false" => {
+                volume_script("set volume output muted true")?;
+                Ok(Self(true))
+            }
+            _ => Err("no_silence".into()),
+        }
+    }
+}
+
+impl Drop for Muted {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = volume_script("set volume output muted false");
+        }
+    }
+}
+
 impl Platform for MacPlatform {
+    fn silence(&self) -> Result<Box<dyn Send>, String> {
+        Ok(Box::new(Muted::start()?))
+    }
+
     fn privacy_screen(&self) -> Result<Box<dyn Send>, String> {
         Ok(Box::new(Blackout::start()?))
     }
 
     fn cursor(&self) -> Option<Cursor> {
         system_cursor()
+    }
+
+    fn locked(&self) -> Option<bool> {
+        use objc2_core_foundation::{CFBoolean, CFString, CFType};
+        let session = objc2_core_graphics::CGSessionCopyCurrentDictionary()?;
+        // SAFETY: the session dictionary has strings as keys and property
+        // list objects as values.
+        let session = unsafe { session.cast_unchecked::<CFString, CFType>() };
+        // The entry only exists while the screen is locked.
+        let entry = session.get(&CFString::from_static_str("CGSSessionScreenIsLocked"));
+        Some(entry.is_some_and(|on| {
+            on.downcast_ref::<CFBoolean>()
+                .is_some_and(CFBoolean::as_bool)
+        }))
     }
 
     /// There is no public call for this, but there is a shortcut.
@@ -208,6 +263,10 @@ impl Platform for MacPlatform {
         }))
     }
 
+    fn area(&self, display: u32) -> Result<super::input::DisplayArea, String> {
+        Ok(area(display))
+    }
+
     fn input(&self, display: u32) -> Result<Box<dyn InputSink>, String> {
         Ok(Box::new(Injector::new(area(display))?))
     }
@@ -225,6 +284,12 @@ impl Platform for MacPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_state_can_be_read() {
+        // None without a logged-in desktop, as on some CI machines.
+        println!("locked: {:?}", MacPlatform.locked());
+    }
 
     #[test]
     fn the_pointer_is_a_png_when_there_is_one() {

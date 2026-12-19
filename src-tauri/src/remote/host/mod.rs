@@ -1,6 +1,7 @@
 //! The controlled side: screen capture, encoding and input injection.
 
 pub mod audio;
+pub mod gamepad;
 pub mod input;
 pub mod keymap;
 #[cfg(target_os = "linux")]
@@ -17,10 +18,18 @@ pub mod software;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]
+mod windows_desktop;
+#[cfg(windows)]
 pub mod windows_encoder;
 
-use super::protocol::{Codec, Control, Cursor, Display};
+use super::protocol::{Codec, Control, Cursor, Display, PowerAction, StrokePart};
+use input::DisplayArea;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// This process is the unattended service's host, see `remote::unattended`.
+pub static UNATTENDED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderConfig {
@@ -63,6 +72,15 @@ pub trait InputSink: Send {
     fn apply(&mut self, message: &Control) -> Result<(), String>;
 }
 
+/// Something to draw on this computer's screens.
+pub enum Note {
+    Stroke(u32, DisplayArea, StrokePart),
+    Clear,
+}
+
+/// Draws notes. May block.
+pub type Notes = Arc<dyn Fn(Note) -> Result<(), String> + Send + Sync>;
+
 /// Receives interleaved 48 kHz stereo samples.
 pub type AudioSink = Box<dyn FnMut(&[i16]) + Send>;
 /// Dropping it stops the capture.
@@ -82,6 +100,10 @@ pub trait Platform: Send + Sync {
         sink: VideoSink,
     ) -> Result<Box<dyn VideoStream>, String>;
     fn input(&self, display: u32) -> Result<Box<dyn InputSink>, String>;
+    /// Where a display is, in the coordinates of the mouse.
+    fn area(&self, _display: u32) -> Result<DisplayArea, String> {
+        Err("that display is no longer connected".into())
+    }
     /// The pointer's current look, or None when it cannot be told.
     fn cursor(&self) -> Option<Cursor> {
         None
@@ -93,10 +115,116 @@ pub trait Platform: Send + Sync {
     fn lock(&self) -> Result<(), String> {
         Err("this system cannot be locked remotely".into())
     }
+    /// Whether the screen is locked, or None when it cannot be told.
+    fn locked(&self) -> Option<bool> {
+        None
+    }
+    /// Type the password into the lock screen. There is no telling here
+    /// whether it was right; `locked` changes if so.
+    fn unlock(&self, password: &str) -> Result<(), String> {
+        type_password(self, password, Duration::from_millis(1500))
+    }
+    /// Mute the computer's own speakers until the result is dropped.
+    fn silence(&self) -> Result<Box<dyn Send>, String> {
+        Err("no_silence".into())
+    }
+    fn power(&self, action: PowerAction) -> Result<(), String> {
+        power(action)
+    }
     /// Capture what the computer is playing.
     fn start_audio(&self, _sink: AudioSink) -> Result<AudioStream, String> {
         Err("this system cannot share its sound".into())
     }
+}
+
+fn type_password(
+    platform: &(impl Platform + ?Sized),
+    password: &str,
+    settle: Duration,
+) -> Result<(), String> {
+    // Anywhere else the password would go to whatever has the focus.
+    let check = || match platform.locked() {
+        Some(true) => Ok(()),
+        _ => Err("not_locked".to_string()),
+    };
+    check()?;
+    let displays = platform.displays()?;
+    let display = displays.iter().find(|d| d.primary).or(displays.first());
+    let mut input = platform.input(display.ok_or("no display")?.id)?;
+    let mut press = |codes: &[&str]| -> Result<(), String> {
+        let order = codes.iter().map(|c| (c, true));
+        for (code, down) in order.chain(codes.iter().rev().map(|c| (c, false))) {
+            let code = code.to_string();
+            input.apply(&Control::Key { code, down })?;
+        }
+        Ok(())
+    };
+    // Wakes the screen and lifts the curtain, but types nothing.
+    press(&["ControlLeft"])?;
+    std::thread::sleep(settle);
+    // Replace whatever was already typed.
+    let select = if cfg!(target_os = "macos") {
+        "MetaLeft"
+    } else {
+        "ControlLeft"
+    };
+    press(&[select, "KeyA"])?;
+    check()?;
+    let text = password.to_string();
+    input.apply(&Control::Text { text })?;
+    let mut enter = |down| {
+        let code = "Enter".into();
+        input.apply(&Control::Key { code, down })
+    };
+    enter(true)?;
+    enter(false)
+}
+
+/// Restart or switch off this computer.
+fn power(action: PowerAction) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let verb = match action {
+            PowerAction::Restart => "restart",
+            PowerAction::Shutdown => "shut down",
+        };
+        let mut command = std::process::Command::new("/usr/bin/osascript");
+        command.args([
+            "-e",
+            &format!("tell application \"System Events\" to {verb}"),
+        ]);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let flag = match action {
+            PowerAction::Restart => "/r",
+            PowerAction::Shutdown => "/s",
+        };
+        let mut command = std::process::Command::new("shutdown.exe");
+        command
+            .args([flag, "/t", "0"])
+            .creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = {
+        let verb = match action {
+            PowerAction::Restart => "reboot",
+            PowerAction::Shutdown => "poweroff",
+        };
+        let mut command = std::process::Command::new("systemctl");
+        command.arg(verb);
+        command
+    };
+    let output = command.output().map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let reason = String::from_utf8_lossy(&output.stderr);
+    Err(format!("power_failed: {}", reason.trim()))
 }
 
 /// This operating system's implementation.
@@ -171,6 +299,74 @@ pub fn append_annex_b(out: &mut Vec<u8>, mut nals: &[u8]) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
+
+    /// Reports being locked as listed, one entry per question.
+    struct Screen {
+        locked: Mutex<Vec<bool>>,
+        typed: Arc<Mutex<Vec<Control>>>,
+    }
+    struct Keys(Arc<Mutex<Vec<Control>>>);
+    impl InputSink for Keys {
+        fn apply(&mut self, message: &Control) -> Result<(), String> {
+            self.0.lock().push(message.clone());
+            Ok(())
+        }
+    }
+    impl Platform for Screen {
+        fn displays(&self) -> Result<Vec<Display>, String> {
+            Ok(vec![Display {
+                id: 1,
+                name: String::new(),
+                width: 1,
+                height: 1,
+                primary: true,
+            }])
+        }
+        fn start_video(
+            &self,
+            _: u32,
+            _: EncoderConfig,
+            _: Gate,
+            _: VideoSink,
+        ) -> Result<Box<dyn VideoStream>, String> {
+            Err(String::new())
+        }
+        fn input(&self, _: u32) -> Result<Box<dyn InputSink>, String> {
+            Ok(Box::new(Keys(self.typed.clone())))
+        }
+        fn locked(&self) -> Option<bool> {
+            Some(self.locked.lock().remove(0))
+        }
+    }
+
+    #[test]
+    fn a_password_is_only_typed_into_a_lock_screen() {
+        for (locked, expected) in [
+            (vec![true, true], true),
+            (vec![false], false),
+            // Unlocked by someone else in the meantime.
+            (vec![true, false], false),
+        ] {
+            let typed = Arc::new(Mutex::new(Vec::new()));
+            let screen = Screen {
+                locked: Mutex::new(locked),
+                typed: typed.clone(),
+            };
+            let result = type_password(&screen, "pw", Duration::ZERO);
+            assert_eq!(result.is_ok(), expected);
+            let typed = typed.lock();
+            let text = Control::Text { text: "pw".into() };
+            assert_eq!(typed.contains(&text), expected);
+            // Nothing stays pressed.
+            let down = |wanted| {
+                let pressed =
+                    |m: &&Control| matches!(m, Control::Key { down, .. } if *down == wanted);
+                typed.iter().filter(pressed).count()
+            };
+            assert_eq!(down(true), down(false));
+        }
+    }
 
     #[test]
     fn annex_b_replaces_each_length_prefix() {
@@ -243,7 +439,13 @@ mod live_host {
         let probe = Enigo::new(&Settings::default()).unwrap();
         let mut seen = Vec::new();
         for at in [0.25, 0.75] {
-            input.apply(&Control::MouseMove { x: at, y: at }).unwrap();
+            input
+                .apply(&Control::MouseMove {
+                    view: 0,
+                    x: at,
+                    y: at,
+                })
+                .unwrap();
             std::thread::sleep(Duration::from_millis(200));
             seen.push(probe.location().unwrap());
         }

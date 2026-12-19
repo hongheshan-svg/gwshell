@@ -417,6 +417,7 @@ mod tests {
                     .unwrap();
                 let frame = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
                 let header = VideoHeader {
+                    view: 0,
                     codec,
                     keyframe: frame.keyframe,
                     sequence: step,

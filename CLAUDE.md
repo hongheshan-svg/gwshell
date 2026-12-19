@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-GWShell is a Tauri 2 desktop SSH/terminal client: React + TypeScript frontend in `src/`, Rust backend in `src-tauri/src/`. The two sides talk only through Tauri `invoke()` commands and backend-emitted events (`pty-data-{id}`, `ssh-data-{id}`, `serial-data-{id}`, `*-exit-{id}`, `sftp-progress-{id}`, `server-metrics-{id}`, `remote-event-{id}`, `remote-exit-{id}`). Frontend and backend directory guides are in `src/CLAUDE.md` and `src-tauri/CLAUDE.md`; they load automatically when a session works under those directories. `AGENTS.md` is the longer guide for other agents. Keep it consistent when you change facts recorded here.
+GWShell is a Tauri 2 desktop SSH/terminal client: React + TypeScript frontend in `src/`, Rust backend in `src-tauri/src/`. The two sides talk only through Tauri `invoke()` commands and backend-emitted events (`pty-data-{id}`, `ssh-data-{id}`, `serial-data-{id}`, `*-exit-{id}`, `sftp-progress-{id}`, `server-metrics-{id}`, `remote-event-{id}`, `remote-exit-{id}`, `remote-windows-{id}`, `remote-note-{display}`). Frontend and backend directory guides are in `src/CLAUDE.md` and `src-tauri/CLAUDE.md`; they load automatically when a session works under those directories. `AGENTS.md` is the longer guide for other agents. Keep it consistent when you change facts recorded here.
 
 ## Commands
 

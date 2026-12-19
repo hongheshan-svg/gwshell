@@ -13,4 +13,4 @@ Every user-facing string goes through i18next. `gwshell.en.json` and `gwshell.zh
 
 ## Remote Desktop
 
-Live sessions are kept outside React in `lib/remoteDesktop/session.ts`, and each owns its canvas, so layout changes never reconnect. `destroyTerminal` closes them. While an element with `data-remote-input` has focus, app shortcuts are off (`keymap/dispatch.ts`): every key belongs to the other machine.
+Live sessions are kept outside React in `lib/remoteDesktop/session.ts`, and each owns its canvas, so layout changes never reconnect. Its file transfers (`transfers.ts`) outlast a lost connection too. Other displays and the mini window are separate Tauri windows that load `main.tsx` without `App` (`view.ts`, `RemoteViewWindow.tsx`; `NotesOverlay.tsx` for drawings on this computer): they only take part in the main window's connection, so never start a session or a store there. `destroyTerminal` closes them. While an element with `data-remote-input` has focus, app shortcuts are off (`keymap/dispatch.ts`): every key belongs to the other machine.

@@ -1,13 +1,19 @@
-use crate::remote::bulk::Listing;
+use crate::remote::bulk::{self, Conflict, Listing};
 use crate::remote::host::{self, Permissions};
-use crate::remote::manager::HostStatus;
+use crate::remote::manager::{unlock_key, HostOptions, HostStatus, Request, ViewWindow};
+use crate::remote::notes::Stroke;
 use crate::remote::protocol::Control;
+use crate::remote::servers::Servers;
+use crate::remote::tunnel::TerminalInput;
 use crate::state::{find_session, AppState};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
+};
 
 #[tauri::command]
 pub async fn remote_host_status(state: State<'_, Arc<AppState>>) -> Result<HostStatus, String> {
@@ -16,29 +22,45 @@ pub async fn remote_host_status(state: State<'_, Arc<AppState>>) -> Result<HostS
 
 #[tauri::command]
 pub async fn remote_host_configure(
-    enabled: bool,
+    options: HostOptions,
     password: Option<String>,
-    sync_clipboard: bool,
-    allow_files: bool,
     state: State<'_, Arc<AppState>>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
     state
         .remote
-        .configure_host(
-            state.inner(),
-            &app_handle,
-            enabled,
-            password,
-            sync_clipboard,
-            allow_files,
-        )
+        .configure_host(state.inner(), &app_handle, options, password)
         .await
 }
 
 #[tauri::command]
 pub async fn remote_host_disconnect(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.remote.disconnect_controller();
+    Ok(())
+}
+
+/// Who is waiting to be let in, if anyone.
+#[tauri::command]
+pub async fn remote_host_request(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<Request>, String> {
+    Ok(state.remote.request())
+}
+
+#[tauri::command]
+pub async fn remote_host_answer(
+    id: u64,
+    accept: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.remote.answer(id, accept);
+    Ok(())
+}
+
+/// Replace the one-time password.
+#[tauri::command]
+pub async fn remote_host_renew_code(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.remote.renew_code();
     Ok(())
 }
 
@@ -92,8 +114,8 @@ pub async fn remote_connect(
                 let _ = events.emit(&event_name, message);
             },
             move |frame| frames.send(InvokeResponseBody::Raw(frame)).is_ok(),
-            move || {
-                let _ = exit.emit(&exit_name, ());
+            move |ending| {
+                let _ = exit.emit(&exit_name, ending);
             },
         )
         .await
@@ -130,22 +152,37 @@ pub async fn remote_file_list(
     state.remote.list_files(&tab_id, path).await
 }
 
-/// Returns the path of the new file on the host. `progress` gets byte counts.
+/// Bytes done, and all of them if known.
+type Progress = Channel<(u64, Option<u64>)>;
+
+/// Returns the path of the new file on the host. Repeating an upload that was
+/// interrupted continues it.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn remote_file_upload(
     tab_id: String,
     transfer_id: String,
     local_path: PathBuf,
     remote_dir: String,
-    progress: Channel<u64>,
+    name: Option<String>,
+    conflict: Conflict,
+    progress: Progress,
     state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
-    let report = move |done| {
-        let _ = progress.send(done);
+    let report = move |done, total| {
+        let _ = progress.send((done, total));
     };
     state
         .remote
-        .upload(&tab_id, transfer_id, &local_path, remote_dir, report)
+        .upload(
+            &tab_id,
+            transfer_id,
+            &local_path,
+            remote_dir,
+            name,
+            conflict,
+            &report,
+        )
         .await
 }
 
@@ -155,43 +192,371 @@ pub async fn remote_file_download(
     transfer_id: String,
     remote_path: String,
     local_path: PathBuf,
-    progress: Channel<u64>,
+    progress: Progress,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let report = move |done| {
-        let _ = progress.send(done);
+    let report = move |done, total| {
+        let _ = progress.send((done, total));
     };
     state
         .remote
-        .download(&tab_id, transfer_id, remote_path, &local_path, report)
+        .download(&tab_id, transfer_id, remote_path, &local_path, &report)
         .await
 }
 
-/// Download a folder as `name` into the local folder `local_dir`.
+/// Make a folder called `name`, or numbered if taken, for a download.
+#[tauri::command]
+pub async fn remote_local_dir(parent: PathBuf, name: String) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || bulk::new_local_dir(&parent, &name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Download what is in a folder into the local folder `into`.
 #[tauri::command]
 pub async fn remote_dir_download(
     tab_id: String,
     transfer_id: String,
     remote_path: String,
-    name: String,
-    local_dir: PathBuf,
-    progress: Channel<u64>,
+    into: PathBuf,
+    progress: Progress,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let report = move |done| {
-        let _ = progress.send(done);
+    let report = move |done, total| {
+        let _ = progress.send((done, total));
     };
     state
         .remote
-        .download_dir(&tab_id, transfer_id, remote_path, &name, &local_dir, report)
+        .download_dir(&tab_id, transfer_id, remote_path, &into, &report)
+        .await
+}
+
+/// Stop a transfer; `keep` leaves the unfinished copy to continue from.
+#[tauri::command]
+pub async fn remote_file_stop(
+    tab_id: String,
+    transfer_id: String,
+    keep: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state
+        .remote
+        .stop_transfer(&tab_id, &transfer_id, keep)
+        .await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remote_file_make_dir(
+    tab_id: String,
+    remote_dir: String,
+    name: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    state.remote.make_dir(&tab_id, remote_dir, name).await
+}
+
+#[tauri::command]
+pub async fn remote_file_rename(
+    tab_id: String,
+    path: String,
+    name: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    state.remote.rename(&tab_id, path, name).await
+}
+
+/// Delete a file, or a folder with everything in it, for good.
+#[tauri::command]
+pub async fn remote_file_delete(
+    tab_id: String,
+    path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.remote.delete(&tab_id, path).await
+}
+
+/// Turn on a computer in the local network by its hardware addresses.
+#[tauri::command]
+pub async fn remote_wake(addresses: Vec<String>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || crate::remote::wake::wake(&addresses))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn remote_servers(state: State<'_, Arc<AppState>>) -> Result<Servers, String> {
+    state.remote.servers(state.inner()).await
+}
+
+/// Use other relay and lookup servers; ends every remote session.
+#[tauri::command]
+pub async fn remote_set_servers(
+    servers: Servers,
+    state: State<'_, Arc<AppState>>,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    state
+        .remote
+        .set_servers(state.inner(), &app_handle, servers)
+        .await
+}
+
+/// Make a port the host can reach available on this computer.
+#[tauri::command]
+pub async fn remote_forward_start(
+    tab_id: String,
+    local_port: u16,
+    host: String,
+    port: u16,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state
+        .remote
+        .start_forward(&tab_id, local_port, host, port)
         .await
 }
 
 #[tauri::command]
-pub async fn remote_file_cancel(
-    transfer_id: String,
+pub async fn remote_forward_stop(
+    tab_id: String,
+    local_port: u16,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    state.remote.cancel_transfer(&transfer_id);
+    state.remote.stop_forward(&tab_id, local_port);
     Ok(())
+}
+
+/// Open a terminal on the host. `output` gets raw bytes, then an empty piece
+/// once it has ended.
+#[tauri::command]
+pub async fn remote_terminal_open(
+    tab_id: String,
+    terminal_id: String,
+    cols: u16,
+    rows: u16,
+    output: Channel<InvokeResponseBody>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let show = move |data| output.send(InvokeResponseBody::Raw(data)).is_ok();
+    state
+        .remote
+        .open_terminal(&tab_id, terminal_id, cols, rows, show)
+        .await
+}
+
+/// The caller sends one piece at a time, so they stay in order.
+#[tauri::command]
+pub async fn remote_terminal_write(
+    terminal_id: String,
+    data: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    for piece in data.as_bytes().chunks(16 * 1024) {
+        let input = TerminalInput::Data(piece.to_vec());
+        state.remote.terminal_input(&terminal_id, input).await?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remote_terminal_resize(
+    terminal_id: String,
+    cols: u16,
+    rows: u16,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let input = TerminalInput::Resize { cols, rows };
+    state.remote.terminal_input(&terminal_id, input).await
+}
+
+#[tauri::command]
+pub async fn remote_terminal_close(
+    terminal_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.remote.close_terminal(&terminal_id);
+    Ok(())
+}
+
+/// Unlock the host's screen with its system password, or the saved one.
+/// Returns whether there was a password to send; if it was right, the host
+/// reports being unlocked.
+#[tauri::command]
+pub async fn remote_unlock(
+    tab_id: String,
+    session_id: String,
+    password: Option<String>,
+    remember: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    state
+        .remote
+        .unlock(state.inner(), &tab_id, session_id, password, remember)
+        .await
+}
+
+#[tauri::command]
+pub async fn remote_unlock_saved(
+    session_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let saved = state.db.load_app_setting_key(&unlock_key(&session_id))?;
+        Ok(saved.is_some())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn remote_unlock_forget(
+    session_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || state.db.delete_app_setting_key(&unlock_key(&session_id)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Open a window for one display of a session, or the mini window. `setup`
+/// is handed to its page as it is.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn remote_window_open(
+    tab_id: String,
+    display: u32,
+    mini: bool,
+    title: String,
+    aspect: f64,
+    setup: serde_json::Value,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    let open = state.remote.windows(&tab_id);
+    if let Some(known) = open
+        .iter()
+        .find(|w| w.display == display || (mini && w.mini))
+    {
+        if let Some(window) = app_handle.get_webview_window(&known.label) {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        return Ok(());
+    }
+    let label = ["remote-view-", &uuid::Uuid::new_v4().to_string()].concat();
+    let aspect = if aspect.is_finite() {
+        aspect.clamp(0.2, 5.0)
+    } else {
+        1.6
+    };
+    let width = if mini { 480.0 } else { 1280.0 };
+    let mut builder =
+        WebviewWindowBuilder::new(&app_handle, &label, WebviewUrl::App("index.html".into()))
+            .title(title)
+            .initialization_script(format!("window.__GWSHELL_VIEW__={setup};"))
+            .inner_size(width, width / aspect)
+            .min_inner_size(240.0, 135.0)
+            .always_on_top(mini);
+    // Each further display goes to a further monitor, as far as there are any.
+    if !mini {
+        let here = window.current_monitor().ok().flatten();
+        let monitors = window.available_monitors().unwrap_or_default();
+        let free = monitors
+            .iter()
+            .filter(|m| {
+                here.as_ref()
+                    .is_some_and(|here| here.position() != m.position())
+            })
+            .nth(open.iter().filter(|w| !w.mini).count());
+        if let Some(monitor) = free {
+            let at = monitor.position().to_logical::<f64>(monitor.scale_factor());
+            builder = builder.position(at.x + 40.0, at.y + 40.0);
+        }
+    }
+    state.remote.add_window(ViewWindow {
+        label: label.clone(),
+        session: tab_id.clone(),
+        display,
+        mini,
+    });
+    let built = builder.build().map_err(|e| e.to_string());
+    let (remote, app) = (state.remote.clone(), app_handle.clone());
+    let report = move |tab: &str| {
+        let _ = app.emit(&format!("remote-windows-{tab}"), remote.windows(tab));
+    };
+    let remote = state.remote.clone();
+    match built {
+        Ok(view) => {
+            report(&tab_id);
+            view.on_window_event(move |event| {
+                if matches!(event, WindowEvent::Destroyed) {
+                    if let Some(tab) = remote.window_closed(&label) {
+                        report(&tab);
+                    }
+                }
+            });
+            Ok(())
+        }
+        Err(error) => {
+            remote.window_closed(&label);
+            Err(error)
+        }
+    }
+}
+
+/// The windows open for a session. Changes come as `remote-windows` events.
+#[tauri::command]
+pub async fn remote_windows(
+    tab_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ViewWindow>, String> {
+    Ok(state.remote.windows(&tab_id))
+}
+
+/// Close the windows of a session: all of them, or only the mini window.
+#[tauri::command]
+pub async fn remote_windows_close(
+    tab_id: String,
+    mini_only: bool,
+    state: State<'_, Arc<AppState>>,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    for view in state.remote.windows(&tab_id) {
+        if mini_only && !view.mini {
+            continue;
+        }
+        if let Some(window) = app_handle.get_webview_window(&view.label) {
+            let _ = window.destroy();
+        }
+    }
+    Ok(())
+}
+
+/// Called by such a window: `frames` gets its pictures from now on. Returns
+/// the number to start the video with.
+#[tauri::command]
+pub async fn remote_view_open(
+    tab_id: String,
+    frames: Channel<InvokeResponseBody>,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<u8, String> {
+    state
+        .remote
+        .open_view(&tab_id, window.label(), move |frame| {
+            frames.send(InvokeResponseBody::Raw(frame)).is_ok()
+        })
+}
+
+/// What has been drawn on a display of this computer.
+#[tauri::command]
+pub async fn remote_notes(
+    display: u32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<Stroke>, String> {
+    Ok(state.remote.notes.strokes(display))
 }

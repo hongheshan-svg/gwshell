@@ -444,6 +444,8 @@ pub async fn delete_session(
         // Only drop from the in-memory cache if the DB delete actually succeeded,
         // otherwise the session reappears on next launch (cache/DB divergence).
         state.db.delete_session(&session_id)?;
+        let unlock_key = crate::remote::manager::unlock_key(&session_id);
+        state.db.delete_app_setting_key(&unlock_key)?;
         state.sessions.lock().retain(|s| s.id != session_id);
         Ok(())
     })

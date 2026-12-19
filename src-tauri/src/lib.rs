@@ -31,6 +31,9 @@ use window::{compute_os_info, toggle_quake_window, OS_INFO};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if remote::unattended::run_from_args() {
+        return;
+    }
     // Warm the keyring master key off the main thread so the synchronous session
     // decrypt below overlaps Database::new()'s file I/O instead of blocking cold
     // start on a (one-time, memoized) keychain lookup.
@@ -113,15 +116,39 @@ pub fn run() {
             commands::remote::remote_host_status,
             commands::remote::remote_host_configure,
             commands::remote::remote_host_disconnect,
+            commands::remote::remote_host_request,
+            commands::remote::remote_host_answer,
+            commands::remote::remote_host_renew_code,
             commands::remote::remote_host_request_permissions,
             commands::remote::remote_connect,
             commands::remote::remote_send,
             commands::remote::remote_disconnect,
+            commands::remote::remote_wake,
+            commands::remote::remote_servers,
+            commands::remote::remote_set_servers,
             commands::remote::remote_file_list,
             commands::remote::remote_file_upload,
             commands::remote::remote_file_download,
-            commands::remote::remote_file_cancel,
+            commands::remote::remote_file_stop,
+            commands::remote::remote_file_make_dir,
+            commands::remote::remote_file_rename,
+            commands::remote::remote_file_delete,
+            commands::remote::remote_local_dir,
             commands::remote::remote_dir_download,
+            commands::remote::remote_window_open,
+            commands::remote::remote_windows,
+            commands::remote::remote_windows_close,
+            commands::remote::remote_view_open,
+            commands::remote::remote_notes,
+            commands::remote::remote_unlock,
+            commands::remote::remote_unlock_saved,
+            commands::remote::remote_unlock_forget,
+            commands::remote::remote_forward_start,
+            commands::remote::remote_forward_stop,
+            commands::remote::remote_terminal_open,
+            commands::remote::remote_terminal_write,
+            commands::remote::remote_terminal_resize,
+            commands::remote::remote_terminal_close,
             commands::serial::serial_open,
             commands::serial::write_to_serial,
             commands::serial::close_serial,

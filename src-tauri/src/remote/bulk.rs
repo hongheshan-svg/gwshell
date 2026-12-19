@@ -3,12 +3,15 @@
 
 use super::clipboard::{Clip, ClipboardInbox, Image};
 use super::protocol::{read_message, write_message, ClipboardFile};
+use super::tunnel;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 const MAX_REQUEST_LEN: usize = 64 * 1024;
@@ -18,6 +21,16 @@ const CHUNK: usize = 256 * 1024;
 /// How long a peer may stay silent mid-transfer.
 const IDLE: Duration = Duration::from_secs(60);
 pub const FILES_DISABLED: &str = "files_disabled";
+pub const NAME_TAKEN: &str = "name_taken";
+pub const SHELL_DISABLED: &str = "shell_disabled";
+
+/// What the other side may ask for, besides sending clipboard images.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rights {
+    pub files: bool,
+    /// Terminals and forwarded ports.
+    pub shell: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -36,6 +49,15 @@ pub struct Listing {
     pub entries: Vec<Entry>,
 }
 
+/// What to do when the host already has something of that name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Conflict {
+    Replace,
+    KeepBoth,
+    Skip,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Request {
@@ -45,21 +67,48 @@ enum Request {
     List {
         path: Option<String>,
     },
-    /// Followed by `size` bytes.
+    /// After `Ready` states how much is already there, the rest follows.
     Put {
         dir: String,
         name: String,
         size: u64,
+        tag: String,
+        conflict: Conflict,
     },
+    /// Drop what an unfinished `Put` left.
+    Discard {
+        dir: String,
+        tag: String,
+    },
+    /// After `Ready`, the controller sends the position to start from.
     Get {
         path: String,
     },
     MakeDir {
         dir: String,
         name: String,
+        /// Use a folder of that name if there is one.
+        merge: bool,
+    },
+    Rename {
+        path: String,
+        name: String,
+    },
+    Delete {
+        path: String,
     },
     /// A private folder for files on their way to the clipboard.
     MakeTempDir,
+    /// From `Ready` on, the stream is the connection to that port.
+    Connect {
+        host: String,
+        port: u16,
+    },
+    /// From `Ready` on, the stream is the terminal.
+    Terminal {
+        cols: u16,
+        rows: u16,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,9 +117,11 @@ enum Reply {
     Listing {
         listing: Listing,
     },
-    /// Followed by `size` bytes for `Get`; go ahead for `Put`.
+    /// The file's size for `Get`; how much of it is there for `Put`.
     Ready {
         size: u64,
+        /// Changes whenever the file does.
+        version: String,
     },
     Done {
         path: String,
@@ -78,6 +129,15 @@ enum Reply {
     Failed {
         message: String,
     },
+}
+
+impl Reply {
+    fn ready(size: u64) -> Self {
+        Self::Ready {
+            size,
+            version: String::new(),
+        }
+    }
 }
 
 async fn idle<T, E: ToString>(
@@ -130,15 +190,172 @@ where
     idle(to.flush()).await
 }
 
-/// Removes a partly written file unless the transfer completes.
-struct Partial(Option<PathBuf>);
+/// Names the unfinished copy of a file: any change to the source gives it
+/// another tag, so a copy is never completed with content of another version.
+fn tag(parts: &[&str]) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        context.update(&(part.len() as u64).to_be_bytes());
+        context.update(part.as_bytes());
+    }
+    let digest = context.finish();
+    digest.as_ref()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
-impl Drop for Partial {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+fn modified(meta: &std::fs::Metadata) -> String {
+    meta.modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_nanos().to_string())
+        .unwrap_or_default()
+}
+
+fn partial_path(dir: &Path, tag: &str) -> Result<PathBuf, String> {
+    if tag.len() != 32 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid transfer".into());
+    }
+    Ok(dir.join(format!(".{tag}.gwpart")))
+}
+
+/// The unfinished copy, positioned at its end, and how long it already is.
+async fn open_partial(path: &Path, size: u64) -> Result<(tokio::fs::File, u64), String> {
+    // Never through a link someone else may have put there.
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err("the unfinished copy is not a regular file".into());
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut have = file.metadata().await.map_err(|e| e.to_string())?.len();
+    if have > size {
+        file.set_len(0).await.map_err(|e| e.to_string())?;
+        have = 0;
+    }
+    file.seek(SeekFrom::Start(have))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok((file, have))
+}
+
+/// How long an unfinished copy waits for another try.
+const ABANDONED: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Remove unfinished copies in this folder that nobody came back for.
+fn sweep(dir: &Path, age: Duration) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (name, path) = (entry.file_name(), entry.path());
+        let ours = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('.')?.strip_suffix(".gwpart"))
+            .is_some_and(|tag| partial_path(dir, tag).is_ok());
+        if !ours || CLAIMS.lock().contains(&path) {
+            continue;
+        }
+        let old = entry.metadata().is_ok_and(|meta| {
+            let since = meta.modified().ok().and_then(|at| at.elapsed().ok());
+            meta.is_file() && since.is_some_and(|since| since > age)
+        });
+        if old {
+            let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// The right to write an unfinished copy, held by one transfer at a time.
+struct Claim(PathBuf);
+
+static CLAIMS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+impl Claim {
+    /// A transfer that just lost its connection may need a moment to go.
+    async fn wait(path: &Path) -> Result<Self, String> {
+        for _ in 0..50 {
+            {
+                let mut claims = CLAIMS.lock();
+                if !claims.iter().any(|claimed| claimed == path) {
+                    claims.push(path.to_path_buf());
+                    return Ok(Self(path.to_path_buf()));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err("this file is already being transferred".into())
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        CLAIMS.lock().retain(|claimed| claimed != &self.0);
+    }
+}
+
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Give a finished copy its real name.
+async fn settle(
+    partial: &Path,
+    dir: &Path,
+    name: &str,
+    conflict: Conflict,
+) -> Result<PathBuf, String> {
+    let target = if conflict == Conflict::Replace {
+        dir.join(name)
+    } else {
+        // Takes the name first, so nothing can slip in between.
+        create_unique(dir, name).await?.1
+    };
+    tokio::fs::rename(partial, &target)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+fn rename_entry(path: &Path, name: &str) -> Result<PathBuf, String> {
+    check_name(name)?;
+    let target = path.parent().ok_or("invalid path")?.join(name);
+    // Changing only the case finds the file itself on some systems.
+    let same = path
+        .file_name()
+        .and_then(|old| old.to_str())
+        .is_some_and(|old| old.to_lowercase() == name.to_lowercase());
+    if !same && exists(&target) {
+        return Err(NAME_TAKEN.into());
+    }
+    std::fs::rename(path, &target).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+/// A slip with one of these would cost everything.
+fn is_protected(path: &Path) -> bool {
+    let Ok(full) = dunce_canonical(path) else {
+        return true;
+    };
+    let home = dirs::home_dir().and_then(|home| dunce_canonical(&home).ok());
+    full.parent().is_none() || home.is_some_and(|home| home.starts_with(&full))
+}
+
+fn delete_entry(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return std::fs::remove_file(path).map_err(|e| e.to_string());
+    }
+    if is_protected(path) {
+        return Err("this folder cannot be deleted".into());
+    }
+    std::fs::remove_dir_all(path).map_err(|e| e.to_string())
 }
 
 /// A bare file name, with nothing that could step out of the directory.
@@ -240,8 +457,9 @@ fn dunce_canonical(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// Answer transfers the peer opens, until the connection ends.
-pub async fn serve(connection: Connection, files: bool, clipboard: Option<ClipboardInbox>) {
-    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+pub async fn serve(connection: Connection, rights: Rights, clipboard: Option<ClipboardInbox>) {
+    // Terminals and ports stay open for long, so there is room for many.
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
     while let Ok((mut tx, mut rx)) = connection.accept_bi().await {
         let Ok(slot) = slots.clone().acquire_owned().await else {
             return;
@@ -250,7 +468,7 @@ pub async fn serve(connection: Connection, files: bool, clipboard: Option<Clipbo
         let connection = connection.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let work = answer(&mut tx, &mut rx, files, clipboard);
+            let work = answer(&mut tx, &mut rx, rights, clipboard);
             let result = tokio::select! {
                 result = work => result,
                 _ = connection.closed() => return,
@@ -266,14 +484,40 @@ pub async fn serve(connection: Connection, files: bool, clipboard: Option<Clipbo
 async fn answer(
     tx: &mut SendStream,
     rx: &mut RecvStream,
-    files: bool,
+    rights: Rights,
     clipboard: Option<ClipboardInbox>,
 ) -> Result<(), String> {
     let request: Request = idle(read_message(rx, MAX_REQUEST_LEN)).await?;
-    if !files && !matches!(request, Request::ClipboardImage) {
-        return Err(FILES_DISABLED.into());
+    match request {
+        Request::ClipboardImage => {}
+        Request::Connect { .. } | Request::Terminal { .. } if !rights.shell => {
+            return Err(SHELL_DISABLED.into());
+        }
+        Request::Connect { .. } | Request::Terminal { .. } => {}
+        _ if !rights.files => return Err(FILES_DISABLED.into()),
+        _ => {}
     }
     match request {
+        Request::Connect { host, port } => {
+            let stream = tunnel::dial(&host, port).await?;
+            idle(write_message(tx, &Reply::ready(0))).await?;
+            tunnel::splice(tx, rx, stream).await;
+            Ok(())
+        }
+        Request::Terminal { cols, rows } => {
+            let shell = tokio::task::spawn_blocking(move || {
+                let mut command = crate::pty::shell_command(None, "UTF-8");
+                if let Some(home) = dirs::home_dir() {
+                    command.cwd(home);
+                }
+                tunnel::Shell::start(command, cols, rows)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            idle(write_message(tx, &Reply::ready(0))).await?;
+            shell.attach(tx, rx).await;
+            Ok(())
+        }
         Request::ClipboardImage => {
             let Some(clipboard) = clipboard else {
                 return Ok(());
@@ -288,23 +532,68 @@ async fn answer(
                 .map_err(|e| e.to_string())??;
             idle(write_message(tx, &Reply::Listing { listing })).await
         }
-        Request::Put { dir, name, size } => {
+        Request::Put {
+            dir,
+            name,
+            size,
+            tag,
+            conflict,
+        } => {
             check_name(&name)?;
-            let (mut file, path) = create_unique(Path::new(&dir), &name).await?;
-            let mut partial = Partial(Some(path.clone()));
-            idle(write_message(tx, &Reply::Ready { size })).await?;
-            copy(rx, &mut file, size, &|_| {}).await?;
-            file.sync_all().await.map_err(|e| e.to_string())?;
-            partial.0 = None;
+            let dir = Path::new(&dir);
+            let target = dir.join(&name);
+            let partial = partial_path(dir, &tag)?;
+            let folder = dir.to_path_buf();
+            tokio::task::spawn_blocking(move || sweep(&folder, ABANDONED))
+                .await
+                .map_err(|e| e.to_string())?;
+            // With an unfinished copy of ours here, whatever has the name is
+            // something else, so skipping would lose the file unnoticed.
+            let path = if conflict == Conflict::Skip && exists(&target) && !exists(&partial) {
+                target
+            } else {
+                let _claim = Claim::wait(&partial).await?;
+                let (mut file, have) = open_partial(&partial, size).await?;
+                idle(write_message(tx, &Reply::ready(have))).await?;
+                // If this fails, what arrived stays for another try.
+                copy(rx, &mut file, size - have, &|_| {}).await?;
+                file.sync_all().await.map_err(|e| e.to_string())?;
+                drop(file);
+                settle(&partial, dir, &name, conflict).await?
+            };
             let path = path.to_string_lossy().into_owned();
+            idle(write_message(tx, &Reply::Done { path })).await
+        }
+        Request::Discard { dir, tag } => {
+            let partial = partial_path(Path::new(&dir), &tag)?;
+            let _claim = Claim::wait(&partial).await?;
+            let _ = tokio::fs::remove_file(&partial).await;
+            idle(write_message(tx, &Reply::Done { path: dir })).await
+        }
+        Request::Rename { path, name } => {
+            let path = rename_entry(Path::new(&path), &name)?;
+            let path = path.to_string_lossy().into_owned();
+            idle(write_message(tx, &Reply::Done { path })).await
+        }
+        Request::Delete { path } => {
+            let target = PathBuf::from(&path);
+            tokio::task::spawn_blocking(move || delete_entry(&target))
+                .await
+                .map_err(|e| e.to_string())??;
             idle(write_message(tx, &Reply::Done { path })).await
         }
         Request::MakeTempDir => {
             let path = private_temp_dir()?.to_string_lossy().into_owned();
             idle(write_message(tx, &Reply::Done { path })).await
         }
-        Request::MakeDir { dir, name } => {
-            let path = create_unique_dir(Path::new(&dir), &name)?;
+        Request::MakeDir { dir, name, merge } => {
+            check_name(&name)?;
+            let existing = Path::new(&dir).join(&name);
+            let path = if merge && is_real_dir(&existing) {
+                existing
+            } else {
+                create_unique_dir(Path::new(&dir), &name)?
+            };
             let path = path.to_string_lossy().into_owned();
             idle(write_message(tx, &Reply::Done { path })).await
         }
@@ -319,10 +608,47 @@ async fn answer(
             let mut file = tokio::fs::File::open(&path)
                 .await
                 .map_err(|e| e.to_string())?;
-            idle(write_message(tx, &Reply::Ready { size: meta.len() })).await?;
-            copy(&mut file, tx, meta.len(), &|_| {}).await
+            let size = meta.len();
+            let version = modified(&meta);
+            idle(write_message(tx, &Reply::Ready { size, version })).await?;
+            let have = idle(rx.read_u64()).await?;
+            if have > size {
+                return Err("the file has changed".into());
+            }
+            file.seek(SeekFrom::Start(have))
+                .await
+                .map_err(|e| e.to_string())?;
+            copy(&mut file, tx, size - have, &|_| {}).await
         }
     }
+}
+
+async fn open_tunnel(
+    connection: &Connection,
+    request: Request,
+) -> Result<(SendStream, RecvStream), String> {
+    let (tx, mut rx) = open(connection, &request).await?;
+    match reply(&mut rx).await? {
+        Reply::Ready { .. } => Ok((tx, rx)),
+        _ => Err("unexpected reply".into()),
+    }
+}
+
+/// Reach a port the host can reach.
+pub async fn connect_port(
+    connection: &Connection,
+    host: String,
+    port: u16,
+) -> Result<(SendStream, RecvStream), String> {
+    open_tunnel(connection, Request::Connect { host, port }).await
+}
+
+pub async fn open_terminal(
+    connection: &Connection,
+    cols: u16,
+    rows: u16,
+) -> Result<(SendStream, RecvStream), String> {
+    open_tunnel(connection, Request::Terminal { cols, rows }).await
 }
 
 pub async fn send_image(connection: &Connection, image: Image) -> Result<(), String> {
@@ -404,7 +730,17 @@ pub async fn push_clipboard(
         return Err("unexpected reply".into());
     };
     for file in &mut files {
-        file.path = upload(connection, Path::new(&file.path), dir.clone(), &|_| {}).await?;
+        let local = PathBuf::from(&file.path);
+        let task = Task::new(&|_, _| {});
+        file.path = upload(
+            connection,
+            &local,
+            dir.clone(),
+            None,
+            Conflict::KeepBoth,
+            &task,
+        )
+        .await?;
     }
     Ok(files)
 }
@@ -419,12 +755,13 @@ pub async fn pull_clipboard(
     let too_much = tokio::sync::Notify::new();
     let finished = AtomicU64::new(0);
     let latest = AtomicU64::new(0);
-    let progress = |now: u64| {
+    let progress = |now: u64, _| {
         latest.store(now, Ordering::Relaxed);
         if finished.load(Ordering::Relaxed) + now > MAX_CLIPBOARD_FILES {
             too_much.notify_one();
         }
     };
+    let task = Task::new(&progress);
     let fetch = async {
         let mut local = Vec::new();
         for file in files {
@@ -433,10 +770,12 @@ pub async fn pull_clipboard(
             check_name(name)?;
             if file.dir {
                 let path = file.path.clone();
-                local.push(download_dir(connection, path, name, &dir, &progress).await?);
+                let into = create_unique_dir(&dir, name)?;
+                download_dir(connection, path, &into, &task).await?;
+                local.push(into);
             } else {
                 let target = dir.join(name);
-                download(connection, file.path.clone(), &target, &progress).await?;
+                download(connection, file.path.clone(), &target, &task).await?;
                 local.push(target);
             }
             finished.fetch_add(latest.swap(0, Ordering::Relaxed), Ordering::Relaxed);
@@ -453,41 +792,135 @@ pub async fn pull_clipboard(
     result
 }
 
-async fn make_remote_dir(
-    connection: &Connection,
-    dir: String,
-    name: String,
-) -> Result<String, String> {
-    let (_tx, mut rx) = open(connection, &Request::MakeDir { dir, name }).await?;
+/// What an unfinished transfer left behind, to continue from or to clear away.
+#[derive(Debug, Clone)]
+pub enum Leftover {
+    Here(PathBuf),
+    Host { dir: String, tag: String },
+}
+
+/// One transfer, as its user sees it.
+pub struct Task<'a> {
+    /// Bytes done, and all of them if known.
+    progress: &'a (dyn Fn(u64, Option<u64>) + Send + Sync),
+    leftover: Mutex<Option<Leftover>>,
+}
+
+impl<'a> Task<'a> {
+    pub fn new(progress: &'a (dyn Fn(u64, Option<u64>) + Send + Sync)) -> Self {
+        Self {
+            progress,
+            leftover: Mutex::new(None),
+        }
+    }
+
+    pub fn leftover(&self) -> Option<Leftover> {
+        self.leftover.lock().clone()
+    }
+}
+
+impl Leftover {
+    /// Clear it away. The host's part takes a connection; without one it goes
+    /// when the host next sweeps that folder.
+    pub async fn discard(self, connection: Option<&Connection>) {
+        match self {
+            Self::Here(path) => {
+                if let Ok(_claim) = Claim::wait(&path).await {
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
+            }
+            Self::Host { dir, tag } => {
+                let request = Request::Discard { dir, tag };
+                if let Some(connection) = connection {
+                    let _ = simple(connection, &request).await;
+                }
+            }
+        }
+    }
+}
+
+/// A request that is answered with nothing but the path it was about.
+async fn simple(connection: &Connection, request: &Request) -> Result<String, String> {
+    let (_tx, mut rx) = open(connection, request).await?;
     match reply(&mut rx).await? {
         Reply::Done { path } => Ok(path),
         _ => Err("unexpected reply".into()),
     }
 }
 
-/// Upload a file, or a folder with everything in it except links. Returns
-/// where it ended up on the host.
+pub async fn make_dir(
+    connection: &Connection,
+    dir: String,
+    name: String,
+) -> Result<String, String> {
+    let merge = false;
+    simple(connection, &Request::MakeDir { dir, name, merge }).await
+}
+
+pub async fn rename(connection: &Connection, path: String, name: String) -> Result<String, String> {
+    simple(connection, &Request::Rename { path, name }).await
+}
+
+pub async fn delete(connection: &Connection, path: String) -> Result<(), String> {
+    let request = Request::Delete { path };
+    simple(connection, &request).await.map(|_| ())
+}
+
+/// The size of everything `upload` would send.
+fn total_size(path: &Path, depth: usize) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() || depth > MAX_DEPTH {
+        return 0;
+    }
+    std::fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| total_size(&entry.path(), depth + 1))
+        .sum()
+}
+
+fn file_name(path: &Path) -> Result<String, String> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(String::from)
+        .ok_or("invalid file name".into())
+}
+
+/// Upload a file, or a folder with everything in it except links. `name`
+/// renames it on the way. Returns where it ended up on the host.
 pub async fn upload(
     connection: &Connection,
     local: &Path,
     dir: String,
-    progress: &(dyn Fn(u64) + Send + Sync),
+    name: Option<String>,
+    conflict: Conflict,
+    task: &Task<'_>,
 ) -> Result<String, String> {
     let meta = tokio::fs::metadata(local)
         .await
         .map_err(|e| e.to_string())?;
-    if !meta.is_dir() {
-        return upload_file(connection, local, dir, progress).await;
-    }
-    let file_name = |path: &Path| {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .map(String::from)
-            .ok_or("invalid file name")
+    let name = match name {
+        Some(name) => name,
+        None => file_name(local)?,
     };
-    let top = make_remote_dir(connection, dir, file_name(local)?).await?;
+    if !meta.is_dir() {
+        let whole = (0, Some(meta.len()));
+        return upload_file(connection, local, dir, name, conflict, whole, task).await;
+    }
+    let path = local.to_path_buf();
+    let total = tokio::task::spawn_blocking(move || total_size(&path, 0))
+        .await
+        .map_err(|e| e.to_string())?;
+    let merge = conflict != Conflict::KeepBoth;
+    let top = simple(connection, &Request::MakeDir { dir, name, merge }).await?;
     let mut queue = vec![(local.to_path_buf(), top.clone(), 0)];
-    let mut total = 0;
+    let mut done = 0;
     while let Some((from, to, depth)) = queue.pop() {
         if depth > MAX_DEPTH {
             return Err("the folder is nested too deeply".into());
@@ -499,29 +932,40 @@ pub async fn upload(
             let kind = entry.file_type().await.map_err(|e| e.to_string())?;
             let path = entry.path();
             if kind.is_dir() {
-                let remote = make_remote_dir(connection, to.clone(), file_name(&path)?).await?;
+                let request = Request::MakeDir {
+                    dir: to.clone(),
+                    name: file_name(&path)?,
+                    merge: true,
+                };
+                let remote = simple(connection, &request).await?;
                 queue.push((path, remote, depth + 1));
             } else if kind.is_file() {
-                let before = total;
-                upload_file(connection, &path, to.clone(), &|n| progress(before + n)).await?;
-                total += entry.metadata().await.map_err(|e| e.to_string())?.len();
+                let size = entry.metadata().await.map_err(|e| e.to_string())?.len();
+                let (name, part) = (file_name(&path)?, (done, Some(total)));
+                upload_file(connection, &path, to.clone(), name, conflict, part, task).await?;
+                done += size;
             }
         }
     }
     Ok(top)
 }
 
-/// Download a folder into `parent`, without following links. Returns the copy.
+/// Make a new folder for `download_dir`, numbered if the name is taken.
+pub fn new_local_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    create_unique_dir(parent, name)
+}
+
+/// Download what is in a folder into `into`, without following links. Files
+/// that are already there stay as they are, so this can be repeated to finish
+/// what was interrupted.
 pub async fn download_dir(
     connection: &Connection,
     path: String,
-    name: &str,
-    parent: &Path,
-    progress: &(dyn Fn(u64) + Send + Sync),
-) -> Result<PathBuf, String> {
-    let top = create_unique_dir(parent, name)?;
-    let mut queue = vec![(path, top.clone(), 0)];
-    let mut total = 0;
+    into: &Path,
+    task: &Task<'_>,
+) -> Result<(), String> {
+    let mut queue = vec![(path, into.to_path_buf(), 0)];
+    let mut done = 0;
     while let Some((from, to, depth)) = queue.pop() {
         if depth > MAX_DEPTH {
             return Err("the folder is nested too deeply".into());
@@ -532,49 +976,78 @@ pub async fn download_dir(
             }
             // The host picks these names; they must not lead elsewhere.
             check_name(&entry.name)?;
+            let local = to.join(&entry.name);
             if entry.dir {
-                let local = create_unique_dir(&to, &entry.name)?;
+                if !is_real_dir(&local) {
+                    std::fs::create_dir(&local).map_err(|e| e.to_string())?;
+                }
                 queue.push((entry.path, local, depth + 1));
             } else {
-                let before = total;
-                let local = to.join(&entry.name);
-                download(connection, entry.path, &local, &|n| progress(before + n)).await?;
-                total += entry.size;
+                if !exists(&local) {
+                    fetch(connection, entry.path, &local, (done, None), task).await?;
+                }
+                done += entry.size;
+                (task.progress)(done, None);
             }
         }
     }
-    Ok(top)
+    Ok(())
 }
 
+/// `part` is what the whole transfer had done before this file, and its size.
+#[allow(clippy::too_many_arguments)]
 async fn upload_file(
     connection: &Connection,
     local: &Path,
     dir: String,
-    progress: &(dyn Fn(u64) + Send + Sync),
+    name: String,
+    conflict: Conflict,
+    part: (u64, Option<u64>),
+    task: &Task<'_>,
 ) -> Result<String, String> {
-    let meta = tokio::fs::metadata(local)
-        .await
-        .map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("not a regular file".into());
-    }
-    let name = local
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("invalid file name")?
-        .to_string();
     let mut file = tokio::fs::File::open(local)
         .await
         .map_err(|e| e.to_string())?;
+    let meta = file.metadata().await.map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
     let size = meta.len();
-    let (mut tx, mut rx) = open(connection, &Request::Put { dir, name, size }).await?;
-    reply(&mut rx).await?;
-    if let Err(error) = copy(&mut file, &mut tx, size, progress).await {
+    let source = local.to_string_lossy();
+    let tag = tag(&[&source, &name, &size.to_string(), &modified(&meta)]);
+    let report = |now| (task.progress)(part.0 + now, part.1);
+    let request = Request::Put {
+        dir: dir.clone(),
+        name,
+        size,
+        tag: tag.clone(),
+        conflict,
+    };
+    *task.leftover.lock() = Some(Leftover::Host { dir, tag });
+    let (mut tx, mut rx) = open(connection, &request).await?;
+    let sent = match reply(&mut rx).await? {
+        Reply::Ready { size: have, .. } if have <= size => have,
+        // Skipped: something of that name is there.
+        Reply::Done { path } => {
+            report(size);
+            *task.leftover.lock() = None;
+            return Ok(path);
+        }
+        _ => return Err("unexpected reply".into()),
+    };
+    file.seek(SeekFrom::Start(sent))
+        .await
+        .map_err(|e| e.to_string())?;
+    report(sent);
+    if let Err(error) = copy(&mut file, &mut tx, size - sent, &|n| report(sent + n)).await {
         // The host knows better why it stopped reading, e.g. a full disk.
         return Err(reply(&mut rx).await.err().unwrap_or(error));
     }
     match reply(&mut rx).await? {
-        Reply::Done { path } => Ok(path),
+        Reply::Done { path } => {
+            *task.leftover.lock() = None;
+            Ok(path)
+        }
         _ => Err("unexpected reply".into()),
     }
 }
@@ -584,23 +1057,40 @@ pub async fn download(
     connection: &Connection,
     path: String,
     local: &Path,
-    progress: &(dyn Fn(u64) + Send + Sync),
+    task: &Task<'_>,
 ) -> Result<(), String> {
-    let (_tx, mut rx) = open(connection, &Request::Get { path }).await?;
-    let Reply::Ready { size } = reply(&mut rx).await? else {
+    fetch(connection, path, local, (0, None), task).await
+}
+
+async fn fetch(
+    connection: &Connection,
+    path: String,
+    local: &Path,
+    part: (u64, Option<u64>),
+    task: &Task<'_>,
+) -> Result<(), String> {
+    let (mut tx, mut rx) = open(connection, &Request::Get { path: path.clone() }).await?;
+    let Reply::Ready { size, version } = reply(&mut rx).await? else {
         return Err("unexpected reply".into());
     };
     let dir = local.parent().ok_or("invalid destination")?;
-    let name = format!(".gwshell-{}.part", uuid::Uuid::new_v4());
-    let (mut file, temporary) = create_unique(dir, &name).await?;
-    let mut partial = Partial(Some(temporary.clone()));
-    copy(&mut rx, &mut file, size, progress).await?;
+    let name = file_name(local)?;
+    let partial = partial_path(dir, &tag(&[&path, &name, &size.to_string(), &version]))?;
+    let _claim = Claim::wait(&partial).await?;
+    let (mut file, have) = open_partial(&partial, size).await?;
+    *task.leftover.lock() = Some(Leftover::Here(partial.clone()));
+    idle(tx.write_u64(have)).await?;
+    // A single file is the whole transfer.
+    let total = (part == (0, None)).then_some(size);
+    let report = |now| (task.progress)(part.0 + now, total);
+    report(have);
+    copy(&mut rx, &mut file, size - have, &|n| report(have + n)).await?;
     file.sync_all().await.map_err(|e| e.to_string())?;
     drop(file);
-    tokio::fs::rename(&temporary, local)
+    tokio::fs::rename(&partial, local)
         .await
         .map_err(|e| e.to_string())?;
-    partial.0 = None;
+    *task.leftover.lock() = None;
     Ok(())
 }
 
@@ -609,10 +1099,15 @@ mod tests {
     use super::*;
     use crate::remote::link::tests::connected_pair;
 
+    const FILES: Rights = Rights {
+        files: true,
+        shell: false,
+    };
+
     #[tokio::test]
     async fn files_go_both_ways_without_replacing_anything() {
         let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), true, None));
+        let serving = tokio::spawn(serve(host.connection.clone(), FILES, None));
         let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let content: Vec<u8> = (0..700_000u32).map(|i| i as u8).collect();
         let source = here.path().join("报告 v1.txt");
@@ -620,11 +1115,18 @@ mod tests {
         let dir = there.path().to_str().unwrap().to_string();
 
         let seen = AtomicU64::new(0);
-        let progress = |n| seen.store(n, Ordering::Relaxed);
+        let progress = |n, _| seen.store(n, Ordering::Relaxed);
+        let task = Task::new(&progress);
         for _ in 0..2 {
-            upload(&controller.connection, &source, dir.clone(), &progress)
-                .await
-                .unwrap();
+            put(
+                &controller.connection,
+                &source,
+                &dir,
+                Conflict::KeepBoth,
+                &task,
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(seen.load(Ordering::Relaxed), 700_000);
 
@@ -636,7 +1138,7 @@ mod tests {
 
         let target = here.path().join("back.txt");
         let path = listing.entries[0].path.clone();
-        download(&controller.connection, path, &target, &|_| {})
+        download(&controller.connection, path, &target, &task)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), content);
@@ -644,7 +1146,7 @@ mod tests {
             &controller.connection,
             "/no/such/file".into(),
             &target,
-            &|_| {},
+            &task,
         );
         assert!(missing.await.is_err());
         assert_eq!(std::fs::read(&target).unwrap(), content, "left alone");
@@ -655,7 +1157,7 @@ mod tests {
     #[tokio::test]
     async fn folders_go_both_ways_without_following_links() {
         let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), true, None));
+        let serving = tokio::spawn(serve(host.connection.clone(), FILES, None));
         let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let project = here.path().join("project");
         std::fs::create_dir_all(project.join("src/empty")).unwrap();
@@ -666,26 +1168,35 @@ mod tests {
 
         let dir = there.path().to_str().unwrap().to_string();
         let seen = AtomicU64::new(0);
-        let progress = |n| seen.store(n, Ordering::Relaxed);
-        let top = upload(&controller.connection, &project, dir, &progress)
-            .await
-            .unwrap();
+        let progress = |n, _| seen.store(n, Ordering::Relaxed);
+        let task = Task::new(&progress);
+        let top = put(
+            &controller.connection,
+            &project,
+            &dir,
+            Conflict::KeepBoth,
+            &task,
+        )
+        .await
+        .unwrap();
         assert_eq!(seen.load(Ordering::Relaxed), 5);
         assert!(!Path::new(&top).join("loop").exists());
         #[cfg(unix)]
         std::os::unix::fs::symlink(&top, Path::new(&top).join("loop")).unwrap();
 
         // The name is taken here, so the copy gets a number.
-        download_dir(
-            &controller.connection,
-            top,
-            "project",
-            here.path(),
-            &progress,
-        )
-        .await
-        .unwrap();
-        let copy = here.path().join("project (1)");
+        let copy = new_local_dir(here.path(), "project").unwrap();
+        assert_eq!(copy, here.path().join("project (1)"));
+        // Repeating it fetches what is missing and leaves the rest.
+        std::fs::write(copy.join("a.txt"), b"mine").unwrap();
+        download_dir(&controller.connection, top.clone(), &copy, &task)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(copy.join("a.txt")).unwrap(), b"mine");
+        std::fs::remove_file(copy.join("a.txt")).unwrap();
+        download_dir(&controller.connection, top, &copy, &task)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(copy.join("a.txt")).unwrap(), b"aaa");
         assert_eq!(std::fs::read(copy.join("src/b.txt")).unwrap(), b"bb");
         assert!(copy.join("src/empty").is_dir());
@@ -696,7 +1207,7 @@ mod tests {
     #[tokio::test]
     async fn copied_files_reach_the_other_clipboard() {
         let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), true, None));
+        let serving = tokio::spawn(serve(host.connection.clone(), FILES, None));
         let here = tempfile::tempdir().unwrap();
         let folder = here.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
@@ -728,29 +1239,213 @@ mod tests {
     #[tokio::test]
     async fn files_are_refused_unless_the_host_allows_them() {
         let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), false, None));
+        let serving = tokio::spawn(serve(host.connection.clone(), Rights::default(), None));
         let error = list_remote(&controller.connection, None).await.unwrap_err();
         assert_eq!(error, FILES_DISABLED);
         serving.abort();
     }
 
-    #[tokio::test]
-    async fn an_interrupted_upload_leaves_nothing_behind() {
-        let (controller, host, _endpoints) = connected_pair().await;
-        let serving = tokio::spawn(serve(host.connection.clone(), true, None));
-        let there = tempfile::tempdir().unwrap();
-        let request = Request::Put {
-            dir: there.path().to_str().unwrap().into(),
-            name: "half.bin".into(),
-            size: 1000,
+    async fn put(
+        connection: &Connection,
+        local: &Path,
+        dir: &str,
+        conflict: Conflict,
+        task: &Task<'_>,
+    ) -> Result<String, String> {
+        upload(connection, local, dir.into(), None, conflict, task).await
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Stops a transfer once it has got somewhere, as a lost connection would.
+    async fn interrupt(progress: &AtomicU64, work: impl std::future::Future) {
+        let some = async {
+            while progress.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         };
-        let (mut tx, mut rx) = open(&controller.connection, &request).await.unwrap();
-        reply(&mut rx).await.unwrap();
-        tx.write_all(&[1; 10]).await.unwrap();
-        tx.finish().unwrap();
-        assert!(reply(&mut rx).await.is_err());
-        assert_eq!(std::fs::read_dir(there.path()).unwrap().count(), 0);
-        serving.abort();
+        tokio::select! {
+            _ = work => panic!("finished too soon"),
+            () = some => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_transfers_continue_where_they_stopped() {
+        let (controller, host, _endpoints) = connected_pair().await;
+        tokio::spawn(serve(host.connection.clone(), FILES, None));
+        let connection = &controller.connection;
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = there.path().to_str().unwrap();
+        let content: Vec<u8> = (0..24_000_000u32).map(|i| (i / 7) as u8).collect();
+        let source = here.path().join("big.bin");
+        std::fs::write(&source, &content).unwrap();
+
+        let (first, last) = (AtomicU64::new(u64::MAX), AtomicU64::new(0));
+        let progress = |n, _| {
+            let _ = first.compare_exchange(u64::MAX, n, Ordering::Relaxed, Ordering::Relaxed);
+            last.store(n, Ordering::Relaxed);
+        };
+        let restart = || {
+            first.store(u64::MAX, Ordering::Relaxed);
+            last.store(0, Ordering::Relaxed);
+        };
+        let task = Task::new(&progress);
+        let send = || put(connection, &source, dir, Conflict::KeepBoth, &task);
+
+        interrupt(&last, send()).await;
+        restart();
+        let path = send().await.unwrap();
+        assert!(first.load(Ordering::Relaxed) > 0, "started over");
+        assert_eq!(std::fs::read(&path).unwrap(), content);
+        assert_eq!(names(there.path()), ["big.bin"]);
+
+        let back = here.path().join("back.bin");
+        restart();
+        interrupt(&last, download(connection, path.clone(), &back, &task)).await;
+        assert!(!back.exists());
+        restart();
+        download(connection, path.clone(), &back, &task)
+            .await
+            .unwrap();
+        assert!(first.load(Ordering::Relaxed) > 0, "started over");
+        assert_eq!(std::fs::read(&back).unwrap(), content);
+
+        // Another version must not be glued to the old beginning.
+        std::fs::remove_file(&back).unwrap();
+        restart();
+        interrupt(&last, download(connection, path.clone(), &back, &task)).await;
+        std::fs::write(&path, &content[1..]).unwrap();
+        download(connection, path.clone(), &back, &task)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&back).unwrap(), content[1..]);
+
+        // Cancelling clears both ends.
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        restart();
+        let dir = there.path().to_str().unwrap();
+        interrupt(
+            &last,
+            put(connection, &source, dir, Conflict::KeepBoth, &task),
+        )
+        .await;
+        let leftover = task.leftover().unwrap();
+        leftover.discard(Some(connection)).await;
+        assert_eq!(names(there.path()), [""; 0]);
+        restart();
+        let back = here.path().join("back.bin");
+        interrupt(&last, download(connection, path, &back, &task)).await;
+        assert_eq!(names(here.path()).len(), 1);
+        let leftover = task.leftover().unwrap();
+        leftover.discard(Some(connection)).await;
+        assert_eq!(names(here.path()), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn taken_names_are_handled_as_asked() {
+        let (controller, host, _endpoints) = connected_pair().await;
+        tokio::spawn(serve(host.connection.clone(), FILES, None));
+        let connection = &controller.connection;
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = there.path().to_str().unwrap();
+        let folder = here.path().join("f");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a"), b"new").unwrap();
+        std::fs::write(folder.join("b"), b"b").unwrap();
+        let old = there.path().join("f");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("a"), b"old").unwrap();
+        let task = Task::new(&|_, _| {});
+
+        put(connection, &folder, dir, Conflict::Skip, &task)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(old.join("a")).unwrap(), b"old");
+        assert_eq!(names(&old), ["a", "b"]);
+        // Ours was under way when something else took its name.
+        let local = folder.join("a");
+        let meta = std::fs::metadata(&local).unwrap();
+        let tag = tag(&[&local.to_string_lossy(), "a", "3", &modified(&meta)]);
+        std::fs::write(partial_path(&old, &tag).unwrap(), b"n").unwrap();
+        let inside = old.to_str().unwrap();
+        let path = put(connection, &local, inside, Conflict::Skip, &task)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
+        assert_eq!(std::fs::read(old.join("a")).unwrap(), b"old");
+        assert_eq!(names(&old), ["a", "a (1)", "b"]);
+
+        put(connection, &folder, dir, Conflict::Replace, &task)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(old.join("a")).unwrap(), b"new");
+        assert_eq!(names(there.path()), ["f"]);
+    }
+
+    #[test]
+    fn only_abandoned_copies_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = partial_path(dir.path(), &tag(&["x"])).unwrap();
+        for path in [partial, dir.path().join(".mine.gwpart")] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        sweep(dir.path(), ABANDONED);
+        assert_eq!(names(dir.path()).len(), 2);
+        std::thread::sleep(Duration::from_millis(20));
+        sweep(dir.path(), Duration::from_millis(1));
+        assert_eq!(names(dir.path()), [".mine.gwpart"]);
+    }
+
+    #[tokio::test]
+    async fn entries_can_be_renamed_and_deleted() {
+        let (controller, host, _endpoints) = connected_pair().await;
+        tokio::spawn(serve(host.connection.clone(), FILES, None));
+        let connection = &controller.connection;
+        let there = tempfile::tempdir().unwrap();
+        let dir = there.path().to_str().unwrap().to_string();
+        let made = make_dir(connection, dir, "new".into()).await.unwrap();
+        std::fs::write(Path::new(&made).join("x"), b"x").unwrap();
+        std::fs::write(there.path().join("keep"), b"k").unwrap();
+
+        let taken = rename(connection, made.clone(), "keep".into()).await;
+        assert_eq!(taken.unwrap_err(), NAME_TAKEN);
+        assert!(rename(connection, made.clone(), "../up".into())
+            .await
+            .is_err());
+        let moved = rename(connection, made, "New".into()).await.unwrap();
+        assert_eq!(names(there.path()), ["New", "keep"]);
+
+        #[cfg(unix)]
+        {
+            // Only the link goes, never what it points to.
+            let link = there.path().join("link");
+            std::os::unix::fs::symlink(&moved, &link).unwrap();
+            let link = link.to_str().unwrap().to_string();
+            delete(connection, link).await.unwrap();
+            assert!(Path::new(&moved).join("x").exists());
+        }
+        delete(connection, moved).await.unwrap();
+        assert_eq!(names(there.path()), ["keep"]);
+    }
+
+    #[test]
+    fn whole_systems_and_homes_are_not_deleted() {
+        let home = dirs::home_dir().unwrap();
+        let root = home.ancestors().last().unwrap();
+        // Asks the rule only: nothing in here could be removed by mistake.
+        for path in [root, home.parent().unwrap()] {
+            assert!(is_protected(path), "{path:?}");
+        }
+        assert!(is_protected(&home));
+        assert!(!is_protected(tempfile::tempdir().unwrap().path()));
     }
 
     #[test]

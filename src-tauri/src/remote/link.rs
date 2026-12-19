@@ -5,7 +5,8 @@ use super::protocol::{
     read_message, write_message, Handshake, RejectReason, VideoHeader, ALPN, MAX_HANDSHAKE_LEN,
     MAX_VIDEO_LEN,
 };
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use super::visitors::is_temporary;
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr};
 use std::future::Future;
 use std::time::Duration;
@@ -20,6 +21,8 @@ pub struct Link {
     pub control_tx: SendStream,
     pub control_rx: RecvStream,
     pub peer_name: String,
+    /// Opened with a one-time password.
+    pub temporary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,9 +90,11 @@ async fn authenticate_to_host(
         endpoint.id().as_bytes(),
         connection.remote_id().as_bytes(),
     );
+    let temporary = is_temporary(password);
     let hello = Handshake::Hello {
         device_name: device_name.to_string(),
         pake: exchange.message().to_vec(),
+        temporary,
     };
     write_message(&mut tx, &hello).await?;
 
@@ -107,6 +112,7 @@ async fn authenticate_to_host(
             control_tx: tx,
             control_rx: rx,
             peer_name: device_name,
+            temporary,
         }),
         Handshake::Accepted { .. } => Err(LinkError::HostUnverified),
         Handshake::Rejected { reason } => Err(LinkError::Rejected(reason)),
@@ -114,11 +120,12 @@ async fn authenticate_to_host(
     }
 }
 
-/// Host side: authenticate a controller on a fresh connection.
+/// Host side: authenticate a controller on a fresh connection. `password`
+/// gives what this peer has to know, for a one-time password if told `true`.
 pub async fn accept(
     endpoint: &Endpoint,
     connection: Connection,
-    password: &str,
+    password: impl FnOnce(&[u8; 32], bool) -> String,
     device_name: &str,
     limiter: &AttemptLimiter,
 ) -> Result<Link, LinkError> {
@@ -141,7 +148,7 @@ pub async fn accept(
 async fn authenticate_controller(
     endpoint: &Endpoint,
     connection: Connection,
-    password: &str,
+    password: impl FnOnce(&[u8; 32], bool) -> String,
     device_name: &str,
     limiter: &AttemptLimiter,
 ) -> Result<Link, LinkError> {
@@ -153,19 +160,26 @@ async fn authenticate_controller(
     let Handshake::Hello {
         device_name: peer_name,
         pake,
+        temporary,
     } = read_message(&mut rx, MAX_HANDSHAKE_LEN).await?
     else {
         return Err(LinkError::Failed("expected hello".into()));
     };
-    // An empty password would let anyone in.
-    if password.is_empty() {
-        return Err(reject(&mut tx, RejectReason::Declined).await);
-    }
     if !limiter.begin(peer.as_bytes()) {
         return Err(reject(&mut tx, RejectReason::TooManyAttempts).await);
     }
+    let password = password(peer.as_bytes(), temporary);
+    // An empty password would let anyone in.
+    if password.is_empty() {
+        let reason = if temporary {
+            RejectReason::WrongPassword
+        } else {
+            RejectReason::Declined
+        };
+        return Err(reject(&mut tx, reason).await);
+    }
 
-    let exchange = Exchange::host(password, peer.as_bytes(), endpoint.id().as_bytes());
+    let exchange = Exchange::host(&password, peer.as_bytes(), endpoint.id().as_bytes());
     let challenge = Handshake::Challenge {
         pake: exchange.message().to_vec(),
     };
@@ -189,6 +203,7 @@ async fn authenticate_controller(
         control_tx: tx,
         control_rx: rx,
         peer_name,
+        temporary,
     })
 }
 
@@ -198,7 +213,16 @@ async fn reject(tx: &mut SendStream, reason: RejectReason) -> LinkError {
     LinkError::Rejected(reason)
 }
 
-/// Send one encoded frame on a stream of its own.
+/// Whether the connection was lost, instead of being closed by either side.
+pub fn is_broken(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(
+            ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::TransportError(_)
+        )
+    )
+}
+
 /// Whether traffic currently takes a relay server instead of going directly.
 pub fn is_relayed(connection: &Connection) -> bool {
     connection
@@ -207,6 +231,7 @@ pub fn is_relayed(connection: &Connection) -> bool {
         .any(|path| path.is_selected() && path.is_relay())
 }
 
+/// Send one encoded frame on a stream of its own.
 pub async fn send_frame(
     connection: &Connection,
     header: &VideoHeader,
@@ -282,7 +307,7 @@ pub mod tests {
             connect(&controller, addr, controller_pw, "controller"),
             async {
                 let connection = host.accept().await.unwrap().await.unwrap();
-                accept(&host, connection, host_pw, "host", &limiter).await
+                accept(&host, connection, |_, _| host_pw.into(), "host", &limiter).await
             }
         );
         Pair {
@@ -309,15 +334,19 @@ pub mod tests {
         assert_eq!(controller.peer_name, "host");
         assert_eq!(host.peer_name, "controller");
 
-        write_message(&mut controller.control_tx, &Control::RequestKeyframe)
-            .await
-            .unwrap();
+        write_message(
+            &mut controller.control_tx,
+            &Control::RequestKeyframe { view: 0 },
+        )
+        .await
+        .unwrap();
         let got: Control = read_message(&mut host.control_rx, MAX_CONTROL_LEN)
             .await
             .unwrap();
-        assert_eq!(got, Control::RequestKeyframe);
+        assert_eq!(got, Control::RequestKeyframe { view: 0 });
 
         let header = VideoHeader {
+            view: 0,
             codec: Codec::H264,
             keyframe: true,
             sequence: 1,
@@ -382,6 +411,7 @@ pub mod tests {
                 for sequence in 0..300 {
                     beat.tick().await;
                     let header = VideoHeader {
+                        view: 0,
                         codec: Codec::Hevc,
                         keyframe: false,
                         sequence,
@@ -445,6 +475,7 @@ pub mod tests {
                 for sequence in 0..90 {
                     beat.tick().await;
                     let header = VideoHeader {
+                        view: 0,
                         codec: Codec::Hevc,
                         keyframe: false,
                         sequence,

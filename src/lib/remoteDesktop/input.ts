@@ -1,20 +1,37 @@
 // Turning browser input into remote input messages.
 
+import type { PadMessage } from './gamepad';
+
 export type RemoteMessage =
-  | { t: 'mouse_move'; x: number; y: number }
+  | PadMessage
+  | { t: 'mouse_move'; view: number; x: number; y: number }
   | { t: 'mouse_delta'; dx: number; dy: number }
   | { t: 'lock' }
   | { t: 'privacy'; on: boolean }
+  | { t: 'lock_at_end'; on: boolean }
+  | { t: 'silence'; on: boolean }
+  | { t: 'power'; action: 'restart' | 'shutdown' }
   | { t: 'mouse_button'; button: 'left' | 'middle' | 'right' | 'back' | 'forward'; down: boolean }
   | { t: 'scroll'; dx: number; dy: number }
   | { t: 'key'; code: string; down: boolean }
   | { t: 'text'; text: string }
   | { t: 'release_all' }
-  | { t: 'request_keyframe' }
+  | { t: 'request_keyframe'; view: number }
+  | { t: 'stop_video'; view: number }
+  | {
+      t: 'stroke';
+      view: number;
+      id: number;
+      color: number;
+      width: number;
+      points: [x: number, y: number][];
+    }
+  | { t: 'clear_strokes' }
   | { t: 'set_audio'; on: boolean }
   | { t: 'ping'; sent_us: number }
   | {
       t: 'start_video';
+      view: number;
       display: number;
       max_fps: number;
       max_bitrate_kbps: number;
@@ -102,6 +119,14 @@ export function enqueue(queue: RemoteMessage[], message: RemoteMessage): void {
       dx: last.dx + message.dx,
       dy: last.dy + message.dy,
     };
+  } else if (
+    message.t === 'gamepad' &&
+    last?.t === 'gamepad' &&
+    message.index === last.index &&
+    message.state.buttons === last.state.buttons
+  ) {
+    // Only sticks moved: no button press can get lost.
+    queue[queue.length - 1] = message;
   } else queue.push(message);
 }
 

@@ -294,6 +294,19 @@ impl Platform for LinuxPlatform {
         Some(Cursor::Name(css_name(&name).into()))
     }
 
+    fn locked(&self) -> Option<bool> {
+        let session = std::env::var("XDG_SESSION_ID").ok()?;
+        let output = std::process::Command::new("loginctl")
+            .args(["show-session", &session, "--property=LockedHint", "--value"])
+            .output()
+            .ok()?;
+        match String::from_utf8_lossy(&output.stdout).trim() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        }
+    }
+
     fn lock(&self) -> Result<(), String> {
         let status = std::process::Command::new("loginctl")
             .arg("lock-session")
@@ -333,14 +346,17 @@ impl Platform for LinuxPlatform {
     }
 
     fn input(&self, display: u32) -> Result<Box<dyn InputSink>, String> {
+        Ok(Box::new(Injector::new(self.area(display)?)?))
+    }
+
+    fn area(&self, display: u32) -> Result<DisplayArea, String> {
         let m = monitor(display)?;
-        let area = DisplayArea {
+        Ok(DisplayArea {
             x: m.x.into(),
             y: m.y.into(),
             width: m.width.into(),
             height: m.height.into(),
-        };
-        Ok(Box::new(Injector::new(area)?))
+        })
     }
 
     fn start_audio(&self, sink: AudioSink) -> Result<AudioStream, String> {

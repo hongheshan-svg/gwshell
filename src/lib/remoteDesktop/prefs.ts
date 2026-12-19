@@ -1,0 +1,123 @@
+// What the user picked for one remote computer, kept between sessions.
+
+export interface VideoPrefs {
+  display: number | null;
+  fps: number;
+  /** null follows the picture size. */
+  bitrateKbps: number | null;
+  /** Long-edge cap; 0 keeps the native resolution. */
+  maxEdge: number;
+  /** One picture pixel per screen pixel instead of fitting the window. */
+  actualSize: boolean;
+  lockAtEnd: boolean;
+}
+
+export const DEFAULT_PREFS: VideoPrefs = {
+  display: null,
+  fps: 60,
+  bitrateKbps: null,
+  maxEdge: 0,
+  actualSize: false,
+  lockAtEnd: false,
+};
+
+export const prefsKey = (sessionId: string) => `gwshell-remote-prefs-${sessionId}`;
+
+export const FPS_CHOICES = [30, 60, 90, 120, 144];
+export const MAX_BITRATE_MBPS = 150;
+
+/** Long edges with the bitrate that suits them, best first. */
+export const SIZES: { maxEdge: number; bitrateKbps: number }[] = [
+  { maxEdge: 0, bitrateKbps: 40_000 },
+  { maxEdge: 3840, bitrateKbps: 40_000 },
+  { maxEdge: 2560, bitrateKbps: 25_000 },
+  { maxEdge: 1920, bitrateKbps: 15_000 },
+  { maxEdge: 1280, bitrateKbps: 4_000 },
+  { maxEdge: 854, bitrateKbps: 1_500 },
+];
+
+export function bitrateFor(prefs: Pick<VideoPrefs, 'bitrateKbps' | 'maxEdge'>): number {
+  const size = SIZES.find((s) => s.maxEdge === prefs.maxEdge) ?? SIZES[0];
+  return prefs.bitrateKbps ?? size.bitrateKbps;
+}
+
+/** Settings read back from storage, ignoring whatever does not fit. */
+export function parsePrefs(json: string | null): VideoPrefs {
+  let saved: Partial<Record<keyof VideoPrefs, unknown>> = {};
+  try {
+    const value: unknown = JSON.parse(json ?? '{}');
+    if (value && typeof value === 'object') saved = value;
+  } catch {
+    // Damaged: start afresh.
+  }
+  const { fps, bitrateKbps, maxEdge, actualSize, lockAtEnd } = saved;
+  const mbps = typeof bitrateKbps === 'number' ? bitrateKbps / 1000 : NaN;
+  return {
+    // Displays are numbered anew on every connection.
+    display: null,
+    fps: FPS_CHOICES.find((f) => f === fps) ?? DEFAULT_PREFS.fps,
+    bitrateKbps: mbps >= 1 && mbps <= MAX_BITRATE_MBPS ? mbps * 1000 : null,
+    maxEdge: SIZES.find((s) => s.maxEdge === maxEdge)?.maxEdge ?? DEFAULT_PREFS.maxEdge,
+    actualSize: actualSize === true,
+    lockAtEnd: lockAtEnd === true,
+  };
+}
+
+/** Trying again cannot help with these. */
+const FINAL_ERRORS = new Set([
+  'wrong_password',
+  'password_required',
+  'too_many_attempts',
+  'declined',
+  'no_answer',
+  'host_unverified',
+  'no_decoder',
+  'session not found',
+]);
+
+/**
+ * Milliseconds to wait before reconnecting for the `attempt`th time (from 0),
+ * or null to give up. A computer that restarts is worth a longer wait.
+ */
+export function retryDelay(
+  attempt: number,
+  error: string | null,
+  restarting: boolean,
+): number | null {
+  if (error !== null && FINAL_ERRORS.has(error)) return null;
+  if (attempt >= (restarting ? 40 : 10)) return null;
+  return Math.min(1000 * 2 ** attempt, 10_000);
+}
+
+export interface ForwardRule {
+  id: string;
+  localPort: number;
+  host: string;
+  port: number;
+  enabled: boolean;
+}
+
+export const validPort = (port: unknown): port is number =>
+  typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+
+function isRule(value: unknown): value is ForwardRule {
+  if (!value || typeof value !== 'object') return false;
+  const rule: Partial<Record<keyof ForwardRule, unknown>> = value;
+  return (
+    typeof rule.id === 'string' &&
+    typeof rule.host === 'string' &&
+    rule.host !== '' &&
+    typeof rule.enabled === 'boolean' &&
+    validPort(rule.localPort) &&
+    validPort(rule.port)
+  );
+}
+
+export function parseRules(json: string | null): ForwardRule[] {
+  try {
+    const saved: unknown = JSON.parse(json ?? '[]');
+    return Array.isArray(saved) ? saved.filter(isRule) : [];
+  } catch {
+    return [];
+  }
+}

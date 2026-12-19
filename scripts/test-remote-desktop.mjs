@@ -119,3 +119,91 @@ assert.deepEqual(
 );
 
 console.log('remote desktop tests passed');
+
+const { padState, PadTracker } = loadTs('src/lib/remoteDesktop/gamepad.ts');
+const button = (value) => ({ pressed: value > 0.1, value });
+const pad = (held = {}, axes = [0, 0, 0, 0]) => ({
+  connected: true,
+  mapping: 'standard',
+  axes,
+  buttons: Array.from({ length: 17 }, (_, i) => button(held[i] ?? 0)),
+});
+assert.deepEqual(padState(pad({ 0: 1, 7: 1, 12: 1 }, [1, 1, 0, -1])), {
+  buttons: 0x1001,
+  lt: 0,
+  rt: 255,
+  lx: 32767,
+  ly: -32767,
+  rx: 0,
+  ry: 32767,
+});
+const tracker = new PadTracker();
+assert.deepEqual(tracker.poll([pad()], true), [], 'an idle controller stays unplugged');
+assert.equal(tracker.poll([pad({ 0: 1 })], true)[0].state.buttons, 0x1000);
+assert.deepEqual(tracker.poll([pad({ 0: 1 })], true), [], 'no change, nothing to send');
+assert.equal(tracker.poll([pad({ 0: 1 })], false)[0].state.buttons, 0, 'released without focus');
+assert.deepEqual(tracker.poll([null], true), [{ t: 'gamepad_gone', index: 0 }]);
+const padQueue = [];
+const padMessage = (buttons, lx) => ({ t: 'gamepad', index: 0, state: { buttons, lx } });
+[padMessage(1, 5), padMessage(1, 9), padMessage(0, 9)].forEach((m) => enqueue(padQueue, m));
+assert.deepEqual(padQueue, [padMessage(1, 9), padMessage(0, 9)], 'presses survive merging');
+console.log('gamepad tests passed');
+
+const { parsePrefs, parseRules, bitrateFor, retryDelay, DEFAULT_PREFS } = loadTs(
+  'src/lib/remoteDesktop/prefs.ts',
+);
+assert.deepEqual(parsePrefs(null), DEFAULT_PREFS);
+assert.deepEqual(parsePrefs('not json'), DEFAULT_PREFS);
+const saved = { display: 3, fps: 90, bitrateKbps: 8000, maxEdge: 2560, actualSize: true };
+assert.deepEqual(parsePrefs(JSON.stringify(saved)), {
+  ...saved,
+  display: null,
+  lockAtEnd: false,
+});
+assert.deepEqual(parsePrefs('{"fps":7,"bitrateKbps":1e9,"maxEdge":5}'), DEFAULT_PREFS);
+assert.equal(bitrateFor({ bitrateKbps: null, maxEdge: 1920 }), 15_000);
+assert.equal(bitrateFor({ bitrateKbps: 3000, maxEdge: 1920 }), 3000);
+
+assert.equal(retryDelay(0, null, false), 1000);
+assert.equal(retryDelay(9, 'timed out', false), 10_000);
+assert.equal(retryDelay(10, null, false), null, 'gives up in the end');
+assert.equal(retryDelay(10, null, true), 10_000, 'a restart takes longer');
+assert.equal(retryDelay(0, 'wrong_password', true), null);
+
+const rule = { id: 'a', localPort: 8080, host: 'db', port: 5432, enabled: true };
+const badRules = [null, { ...rule, port: 0 }, { ...rule, localPort: '1' }, { ...rule, host: '' }];
+assert.deepEqual(parseRules(JSON.stringify([rule, ...badRules])), [rule]);
+assert.deepEqual(parseRules('{}'), []);
+console.log('remote preference tests passed');
+
+const { freeName, speedOf } = loadTs('src/lib/remoteDesktop/transfers.ts');
+assert.equal(freeName('a.txt', ['b.txt']), 'a.txt');
+assert.equal(freeName('a.txt', ['A.TXT', 'a (1).txt']), 'a (2).txt');
+assert.equal(freeName('.env', ['.env']), '.env (1)', 'a leading dot is no extension');
+assert.equal(speedOf([]), 0);
+assert.equal(speedOf([{ at: 0, done: 0 }, { at: 500, done: 1000 }]), 2000); // prettier-ignore
+console.log('remote transfer tests passed');
+
+const { comboLabel, parseCombos } = loadTs('src/lib/remoteDesktop/combos.ts');
+assert.equal(comboLabel(['ControlLeft', 'ShiftLeft', 'KeyA'], false), 'Ctrl+Shift+A');
+assert.equal(comboLabel(['MetaLeft', 'Digit3'], true), '⌘ 3');
+assert.equal(comboLabel(['F5'], false), 'F5');
+assert.deepEqual(parseCombos('[["MetaLeft","KeyL"],[],["<b>"],[1],"KeyA"]'), [['MetaLeft', 'KeyL']]); // prettier-ignore
+assert.deepEqual(parseCombos('{'), []);
+assert.equal(retryDelay(0, 'no_answer', true), null, 'asking again would only bother people');
+console.log('remote key combination tests passed');
+
+const { addPiece } = loadTs('src/lib/remoteDesktop/strokes.ts');
+const piece = (...points) => ({ id: 1, color: 0, width: 0.01, points });
+const one = addPiece([], 0, piece([0, 0], [1, 1]));
+assert.deepEqual(addPiece(one, 2, piece([2, 2]))[0].points, [[0, 0], [1, 1], [2, 2]]); // prettier-ignore
+assert.equal(addPiece(one, 0, piece([0, 0])), one, 'a piece that came before changes nothing');
+assert.equal(addPiece(one, 5, piece([9, 9])), null, 'a gap means loading everything again');
+assert.equal(addPiece([], 1, piece([9, 9])), null);
+
+const { sameDisplay } = loadTs('src/lib/remoteDesktop/windows.ts');
+const screen = (id, name) => ({ id, name, width: 1920, height: 1080, primary: false });
+assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'B'), screen(2, 'A')]).id, 1);
+assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'B'), screen(2, 'B')]).id, 2);
+assert.equal(sameDisplay(screen(2, 'B'), [screen(1, 'A')]), undefined);
+console.log('remote window and drawing tests passed');

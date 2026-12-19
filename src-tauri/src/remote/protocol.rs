@@ -42,6 +42,9 @@ pub enum Handshake {
     Hello {
         device_name: String,
         pake: Vec<u8>,
+        /// Which password it is for: a one-time one, or the permanent one.
+        #[serde(default)]
+        temporary: bool,
     },
     /// Host to controller.
     Challenge {
@@ -80,6 +83,48 @@ pub enum MouseButton {
     Forward,
 }
 
+/// A stroke, or the next piece of one that was begun with the same id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrokePart {
+    pub id: u32,
+    /// 0xRRGGBB.
+    pub color: u32,
+    /// Fractions of the display: `width` and the first of each point of its
+    /// width, the second of its height.
+    pub width: f32,
+    pub points: Vec<[f32; 2]>,
+}
+
+/// Text that must not end up in a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Restart,
+    Shutdown,
+}
+
+/// A game controller in XInput's layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PadState {
+    pub buttons: u16,
+    pub lt: u8,
+    pub rt: u8,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Display {
     pub id: u32,
@@ -94,7 +139,11 @@ pub struct Display {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Control {
     // Controller to host
+    /// `view` numbers the pictures shown at the same time, each of one
+    /// display; 0 is the main one.
     StartVideo {
+        #[serde(default)]
+        view: u8,
         display: u32,
         max_fps: u32,
         max_bitrate_kbps: u32,
@@ -102,12 +151,28 @@ pub enum Control {
         max_edge: u32,
         hevc: bool,
     },
-    RequestKeyframe,
+    StopVideo {
+        view: u8,
+    },
+    RequestKeyframe {
+        #[serde(default)]
+        view: u8,
+    },
+    /// Draw on the display shown in `view`.
+    Stroke {
+        #[serde(default)]
+        view: u8,
+        #[serde(flatten)]
+        part: StrokePart,
+    },
+    ClearStrokes,
     SetAudio {
         on: bool,
     },
     /// Position as a fraction of the display, so scaling never matters.
     MouseMove {
+        #[serde(default)]
+        view: u8,
         x: f64,
         y: f64,
     },
@@ -116,12 +181,35 @@ pub enum Control {
         dx: f64,
         dy: f64,
     },
+    Gamepad {
+        index: u8,
+        state: PadState,
+    },
+    GamepadGone {
+        index: u8,
+    },
     /// Lock the host's screen.
     Lock,
     /// Black out the host's own screen while the controller still sees it.
     /// The host answers with the state it is really in.
     Privacy {
         on: bool,
+    },
+    /// Lock the host's screen as soon as the session ends, however it ends.
+    LockAtEnd {
+        on: bool,
+    },
+    /// Type the system password into the lock screen.
+    Unlock {
+        password: Secret,
+    },
+    /// Silence the host's own speakers; the controller still hears it. The
+    /// host answers with the state it is really in.
+    Silence {
+        on: bool,
+    },
+    Power {
+        action: PowerAction,
     },
     MouseButton {
         button: MouseButton,
@@ -144,13 +232,31 @@ pub enum Control {
     ReleaseAll,
 
     // Host to controller
+    /// The host's user is being asked. Everything else waits until then.
+    Asking,
     Displays {
         displays: Vec<Display>,
         /// `std::env::consts::OS`, so the controller can map shortcuts.
         os: String,
+        /// Network hardware addresses, for waking it up later.
+        #[serde(default)]
+        wake: Vec<String>,
+        /// Runs as a service, so it also reaches the sign-in screen.
+        #[serde(default)]
+        unattended: bool,
+        /// Terminals and forwarded ports are allowed.
+        #[serde(default)]
+        shell: bool,
+        /// Drawing on the screens is possible.
+        #[serde(default)]
+        notes: bool,
     },
     Error {
         message: String,
+    },
+    /// Whether the host's screen is locked, at the start and on changes.
+    Locked {
+        on: bool,
     },
     Cursor {
         cursor: Cursor,
@@ -176,6 +282,9 @@ pub enum Control {
     Pong {
         sent_us: u64,
     },
+    /// From a newer version. Ignoring it beats ending the session.
+    #[serde(other)]
+    Unknown,
 }
 
 pub async fn write_message<W, T>(writer: &mut W, message: &T) -> Result<(), String>
@@ -220,14 +329,19 @@ pub enum Codec {
 /// handed to the WebView unchanged, so the frontend parser must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoHeader {
+    /// Below `MAX_VIEWS`; shares a byte with the keyframe mark.
+    pub view: u8,
     pub codec: Codec,
     pub keyframe: bool,
-    /// Consecutive within a session; a gap means a frame was lost.
+    /// Consecutive within a view; a gap means a frame was lost.
     pub sequence: u32,
     pub capture_us: u64,
     pub width: u16,
     pub height: u16,
 }
+
+/// Pictures shown at the same time. Each takes a capture and an encoder.
+pub const MAX_VIEWS: u8 = 8;
 
 impl VideoHeader {
     pub const LEN: usize = 18;
@@ -235,7 +349,7 @@ impl VideoHeader {
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut out = [0; Self::LEN];
         out[0] = self.codec as u8;
-        out[1] = self.keyframe as u8;
+        out[1] = self.keyframe as u8 | self.view << 1;
         out[2..6].copy_from_slice(&self.sequence.to_be_bytes());
         out[6..14].copy_from_slice(&self.capture_us.to_be_bytes());
         out[14..16].copy_from_slice(&self.width.to_be_bytes());
@@ -249,6 +363,7 @@ impl VideoHeader {
             .and_then(|b| b.try_into().ok())
             .ok_or("video header truncated")?;
         Ok(Self {
+            view: b[1] >> 1,
             codec: match b[0] {
                 1 => Codec::H264,
                 2 => Codec::Hevc,
@@ -293,6 +408,7 @@ mod tests {
     #[test]
     fn video_header_round_trips() {
         let header = VideoHeader {
+            view: MAX_VIEWS - 1,
             codec: Codec::Hevc,
             keyframe: true,
             sequence: 7,
@@ -312,9 +428,44 @@ mod tests {
     #[test]
     fn a_host_cannot_claim_a_route() {
         let json = serde_json::to_string(&Control::Route { relayed: false }).unwrap();
-        assert!(!matches!(
-            serde_json::from_str(&json),
-            Ok(Control::Route { .. })
-        ));
+        assert_eq!(
+            serde_json::from_str::<Control>(&json).unwrap(),
+            Control::Unknown
+        );
+    }
+
+    #[test]
+    fn messages_without_a_view_mean_the_main_one() {
+        let json = r#"{"t":"mouse_move","x":0.5,"y":0.25}"#;
+        let expected = Control::MouseMove {
+            view: 0,
+            x: 0.5,
+            y: 0.25,
+        };
+        assert_eq!(serde_json::from_str::<Control>(json).unwrap(), expected);
+        let json = r#"{"t":"stroke","view":1,"id":3,"color":255,"width":0.01,"points":[[0,1]]}"#;
+        let Control::Stroke { view, part } = serde_json::from_str(json).unwrap() else {
+            panic!("not a stroke");
+        };
+        assert_eq!((view, part.id, part.points), (1, 3, vec![[0.0, 1.0]]));
+    }
+
+    #[test]
+    fn passwords_are_not_printed() {
+        let message = Control::Unlock {
+            password: Secret("hunter2".into()),
+        };
+        assert!(!format!("{message:?}").contains("hunter2"));
+        let json = serde_json::to_string(&message).unwrap();
+        assert_eq!(serde_json::from_str::<Control>(&json).unwrap(), message);
+    }
+
+    #[test]
+    fn messages_from_a_newer_version_are_not_errors() {
+        let message = r#"{"t":"not_invented_yet","x":1}"#;
+        assert_eq!(
+            serde_json::from_str::<Control>(message).unwrap(),
+            Control::Unknown
+        );
     }
 }

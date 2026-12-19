@@ -60,6 +60,9 @@ const AppMenu = lazy(() =>
 const UpdateChecker = lazy(() =>
   import('./components/UpdateChecker/UpdateChecker').then((m) => ({ default: m.UpdateChecker })),
 );
+const RemoteConsent = lazy(() =>
+  import('./components/RemoteDesktop/RemoteConsent').then((m) => ({ default: m.RemoteConsent })),
+);
 const SecurityNotice = lazy(() =>
   import('./components/SecurityNotice/SecurityNotice').then((m) => ({ default: m.SecurityNotice })),
 );
@@ -236,6 +239,7 @@ function App() {
           {showCommandPalette && <CommandPalette />}
           {groupDefaultsTarget !== null && <GroupDefaultsModal />}
           <UpdateChecker />
+          <RemoteConsent />
           <SecurityNotice />
           <ServerPanel />
         </Suspense>

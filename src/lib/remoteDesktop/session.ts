@@ -2,10 +2,21 @@
 // instances, so layout changes can move the picture without reconnecting.
 
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { codecString, parseFrame, type RemoteFrame } from './video';
+import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { AUDIO_KIND, AudioPlayer } from './audio';
-import { cursorCss, enqueue, type RemoteCursor, type RemoteMessage } from './input';
+import {
+  bitrateFor,
+  DEFAULT_PREFS,
+  parsePrefs,
+  prefsKey,
+  retryDelay,
+  type VideoPrefs,
+} from './prefs';
+import { Transfers } from './transfers';
+import { CONTROLLING, Outbox } from './outbox';
+import { RemotePicture, supportsHevc } from './picture';
+import type { ViewSetup, ViewWindow } from './windows';
+import { cursorCss, type RemoteCursor, type RemoteMessage } from './input';
 
 export interface RemoteDisplay {
   id: number;
@@ -15,104 +26,149 @@ export interface RemoteDisplay {
   primary: boolean;
 }
 
-export interface VideoPrefs {
-  display: number | null;
+export interface RemoteStats {
   fps: number;
-  bitrateKbps: number;
-  /** Long-edge cap; 0 keeps the native resolution. */
-  maxEdge: number;
+  kbps: number;
+  rttMs: number | null;
+  /** Over the whole connection. */
+  rttAverage: number | null;
+  rttMax: number | null;
+  codec: string;
+  /** From `performance.now()`. */
+  since: number;
 }
 
 export interface RemoteState {
-  status: 'connecting' | 'connected' | 'closed' | 'failed';
+  /** `asking`: the host's user decides whether we may connect. */
+  status: 'connecting' | 'asking' | 'connected' | 'closed' | 'failed';
+  /** Getting a broken connection back: which attempt this is; 0 if not. */
+  retry: number;
   error: string | null;
   notice: string | null;
   peerName: string;
   remoteMac: boolean;
   remoteWindows: boolean;
+  /** Also reaches the sign-in screen, so locking is harmless. */
+  unattended: boolean;
   displays: RemoteDisplay[];
   prefs: VideoPrefs;
-  stats: { fps: number; kbps: number; rttMs: number | null; codec: string };
+  stats: RemoteStats;
   hasPicture: boolean;
   sound: boolean;
   privacy: boolean;
+  /** The host's own speakers are muted. */
+  silent: boolean;
+  /** Only watching: nothing typed or clicked here goes out. */
+  viewOnly: boolean;
+  /** The host's screen is locked. */
+  locked: boolean;
+  unlocking: 'working' | 'failed' | null;
+  /** Its system password is kept here, encrypted. */
+  unlockSaved: boolean;
+  /** The host can show drawings on its screens. */
+  notes: boolean;
+  /** Displays shown in windows of their own. */
+  windows: ViewWindow[];
+  /** The host allows terminals and forwarded ports. */
+  shell: boolean;
   /** Through a relay server, which is slower; null until known. */
   relayed: boolean | null;
 }
 
 type HostEvent =
-  | { t: 'displays'; displays: RemoteDisplay[]; os: string }
+  | {
+      t: 'displays';
+      displays: RemoteDisplay[];
+      os: string;
+      wake?: string[];
+      unattended?: boolean;
+      shell?: boolean;
+      notes?: boolean;
+    }
+  | { t: 'asking' }
   | { t: 'error'; message: string }
   | { t: 'pong'; sent_us: number }
   | { t: 'cursor'; cursor: RemoteCursor }
   | { t: 'privacy'; on: boolean }
+  | { t: 'silence'; on: boolean }
+  | { t: 'locked'; on: boolean }
   | { t: 'route'; relayed: boolean }
   | { t: 'other' };
 
-/** Frames the decoder may hold before we jump ahead to a fresh keyframe. */
-const MAX_DECODE_QUEUE = 8;
-const KEYFRAME_RETRY_MS = 1000;
-
-const DEFAULT_PREFS: VideoPrefs = { display: null, fps: 60, bitrateKbps: 40_000, maxEdge: 0 };
-
-async function supportsHevc(): Promise<boolean> {
-  if (typeof VideoDecoder === 'undefined') return false;
-  try {
-    const support = await VideoDecoder.isConfigSupported({
-      codec: 'hvc1.1.6.L153.B0',
-      codedWidth: 3840,
-      codedHeight: 2160,
-      optimizeForLatency: true,
-    });
-    return support.supported === true;
-  } catch {
-    return false;
-  }
-}
-
+/** Pings, one a second, before the connection counts as broken. */
+const MAX_UNANSWERED = 12;
+const UNLOCK_WAIT_MS = 10_000;
+const NO_STATS: RemoteStats = {
+  fps: 0,
+  kbps: 0,
+  rttMs: null,
+  rttAverage: null,
+  rttMax: null,
+  codec: '',
+  since: 0,
+};
 export class RemoteSession {
-  readonly canvas = document.createElement('canvas');
+  readonly picture = new RemotePicture(
+    () => this.state.displays.length > 0 && this.send({ t: 'request_keyframe', view: 0 }),
+    () => !this.state.hasPicture && this.update({ hasPicture: true }),
+  );
   state: RemoteState = {
     status: 'connecting',
+    retry: 0,
     error: null,
     notice: null,
     peerName: '',
     remoteMac: false,
     remoteWindows: false,
+    unattended: false,
     displays: [],
     prefs: DEFAULT_PREFS,
-    stats: { fps: 0, kbps: 0, rttMs: null, codec: '' },
+    stats: NO_STATS,
     hasPicture: false,
     sound: true,
     privacy: false,
+    silent: false,
+    viewOnly: false,
+    shell: false,
+    notes: false,
+    windows: [],
+    locked: false,
+    unlocking: null,
+    unlockSaved: false,
     relayed: null,
   };
   readonly audio = new AudioPlayer();
+  readonly transfers: Transfers;
+  /** Where the file panel was, for opening it again. */
+  lastFolder: string | null = null;
 
-  private readonly context = this.canvas.getContext('2d', { alpha: false, desynchronized: true });
   private readonly subscribers = new Set<() => void>();
   private unlisten: UnlistenFn[] = [];
-  private decoder: VideoDecoder | null = null;
-  private codec = '';
   private hevc = false;
-  private nextSequence: number | null = null;
-  private needKeyframe = true;
-  private keyframeAskedAt = 0;
-  private latest: VideoFrame | null = null;
-  private paintScheduled = false;
-  private queue: RemoteMessage[] = [];
-  private sending = false;
+  private readonly outbox: Outbox;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private painted = 0;
   private bytes = 0;
   /** Bumped on every connect and close, so late callbacks can tell. */
   private generation = 0;
+  private rtts = { count: 0, sum: 0 };
+  private password: string | undefined;
+  private restarting = false;
+  /** The lock state at the start has been dealt with. */
+  private lockSeen = false;
+  private unlockTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Pings sent since the last answer. */
+  private unanswered = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly tabId: string,
     private readonly sessionId: string,
     private readonly onConnected: (connected: boolean) => void,
-  ) {}
+  ) {
+    this.outbox = new Outbox(tabId);
+    this.transfers = new Transfers(tabId, () => this.state.status === 'connected');
+    this.state.prefs = parsePrefs(localStorage.getItem(prefsKey(sessionId)));
+  }
 
   subscribe = (notify: () => void) => {
     this.subscribers.add(notify);
@@ -128,7 +184,25 @@ export class RemoteSession {
     this.subscribers.forEach((notify) => notify());
   }
 
+  /** The user's choice to connect, as opposed to getting a connection back. */
   async connect(password?: string): Promise<void> {
+    this.password = password;
+    this.restarting = false;
+    this.update({ retry: 0, privacy: false, silent: false, unlocking: null });
+    await this.open();
+  }
+
+  /** Try again later if that makes sense. */
+  private retry(error: string | null): boolean {
+    const delay = retryDelay(this.state.retry, error, this.restarting);
+    if (delay === null) return false;
+    this.teardown();
+    this.update({ status: 'connecting', retry: this.state.retry + 1, hasPicture: false });
+    this.retryTimer = setTimeout(() => void this.open(), delay);
+    return true;
+  }
+
+  private async open(): Promise<void> {
     this.teardown();
     const generation = this.generation;
     const current = () => generation === this.generation;
@@ -137,8 +211,8 @@ export class RemoteSession {
       error: null,
       notice: null,
       hasPicture: false,
-      privacy: false,
       relayed: null,
+      locked: false,
     });
     if (typeof VideoDecoder === 'undefined') {
       this.update({ status: 'failed', error: 'no_decoder' });
@@ -150,8 +224,11 @@ export class RemoteSession {
         listen<HostEvent>(`remote-event-${this.tabId}`, (e) => {
           if (current()) this.handleEvent(e.payload);
         }),
-        listen(`remote-exit-${this.tabId}`, () => {
-          if (current()) this.handleExit();
+        listen<'closed' | 'lost'>(`remote-exit-${this.tabId}`, (e) => {
+          if (current()) this.handleExit(e.payload === 'lost');
+        }),
+        listen<ViewWindow[]>(`remote-windows-${this.tabId}`, (e) => {
+          if (current()) this.handleWindows(e.payload);
         }),
       ]);
       if (!current()) {
@@ -159,6 +236,10 @@ export class RemoteSession {
         return;
       }
       this.unlisten = unlisten;
+      // Some may have been closed while nothing was listening.
+      const windows = await invoke<ViewWindow[]>('remote_windows', { tabId: this.tabId });
+      if (!current()) return;
+      this.update({ windows });
       const frames = new Channel<ArrayBuffer>();
       frames.onmessage = (buffer) => {
         if (current()) this.handleFrame(buffer);
@@ -166,25 +247,131 @@ export class RemoteSession {
       const peerName = await invoke<string>('remote_connect', {
         tabId: this.tabId,
         sessionId: this.sessionId,
-        password: password ?? null,
+        password: this.password ?? null,
         frames,
       });
       if (!current()) return;
-      this.update({ status: 'connected', peerName });
-      this.onConnected(true);
-      this.startVideo();
-      this.send({ t: 'set_audio', on: this.state.sound });
-      this.timer = setInterval(() => this.tick(), 1000);
+      this.update({ peerName });
+      // The host may already have said that its user is being asked.
+      if (this.state.status === 'connecting') this.begin();
     } catch (error) {
       if (!current()) return;
+      if (this.state.retry > 0 && this.retry(String(error))) return;
       this.teardown();
-      this.update({ status: 'failed', error: String(error) });
+      this.closeWindows(false);
+      this.update({ status: 'failed', retry: 0, error: String(error) });
     }
   }
 
-  setPrefs(patch: Partial<VideoPrefs>) {
-    this.update({ prefs: { ...this.state.prefs, ...patch } });
+  /** The host serves us from here on. */
+  private begin() {
+    this.rtts = { count: 0, sum: 0 };
+    this.unanswered = 0;
+    this.lockSeen = false;
+    this.update({ status: 'connected', stats: { ...NO_STATS, since: performance.now() } });
+    this.onConnected(true);
     this.startVideo();
+    // Before a broken connection these were on, so they belong back.
+    const { privacy, silent, prefs } = this.state;
+    if (privacy) this.send({ t: 'privacy', on: true });
+    if (silent) this.send({ t: 'silence', on: true });
+    if (prefs.lockAtEnd) this.send({ t: 'lock_at_end', on: true });
+    this.send({ t: 'set_audio', on: this.state.sound });
+    this.timer = setInterval(() => this.tick(), 1000);
+    void this.transfers.pump();
+  }
+
+  setPrefs(patch: Partial<VideoPrefs>) {
+    const before = this.state.prefs;
+    const prefs = { ...before, ...patch };
+    this.update({ prefs });
+    localStorage.setItem(prefsKey(this.sessionId), JSON.stringify(prefs));
+    if (prefs.lockAtEnd !== before.lockAtEnd) {
+      this.send({ t: 'lock_at_end', on: prefs.lockAtEnd });
+    }
+    const picture = (p: VideoPrefs) => [p.display, p.fps, p.maxEdge, bitrateFor(p)].join();
+    if (picture(prefs) !== picture(before)) this.startVideo();
+  }
+
+  setViewOnly(on: boolean) {
+    // Let go of whatever is still held before going quiet.
+    if (on) this.send({ t: 'release_all' });
+    this.update({ viewOnly: on });
+    void emit(`remote-view-only-${this.tabId}`, on);
+  }
+
+  setSilent(on: boolean) {
+    this.send({ t: 'silence', on });
+  }
+
+  power(action: 'restart' | 'shutdown') {
+    this.restarting = action === 'restart';
+    this.send({ t: 'power', action });
+  }
+
+  /** Without a password, use the saved one. */
+  async unlock(password: string, remember: boolean) {
+    const { tabId, sessionId } = this;
+    this.update({ unlocking: 'working' });
+    if (this.unlockTimer) clearTimeout(this.unlockTimer);
+    // The host cannot tell whether the password was right: it unlocks or not.
+    this.unlockTimer = setTimeout(() => this.unlockFailed(), UNLOCK_WAIT_MS);
+    try {
+      const sent = await invoke<boolean>('remote_unlock', {
+        tabId,
+        sessionId,
+        password: password || null,
+        remember,
+      });
+      if (!sent) this.unlockFailed();
+    } catch (error) {
+      if (String(error) === 'password_not_saved') this.update({ notice: 'password_not_saved' });
+      else this.unlockFailed();
+    }
+    await this.loadUnlockSaved();
+  }
+
+  private unlockFailed() {
+    if (this.unlockTimer) clearTimeout(this.unlockTimer);
+    this.unlockTimer = null;
+    if (this.state.unlocking === 'working') this.update({ unlocking: 'failed' });
+  }
+
+  private async loadUnlockSaved() {
+    const { sessionId } = this;
+    const saved = await invoke<boolean>('remote_unlock_saved', { sessionId }).catch(() => false);
+    this.update({ unlockSaved: saved === true });
+  }
+
+  async forgetUnlock() {
+    await invoke('remote_unlock_forget', { sessionId: this.sessionId }).catch(() => {});
+    await this.loadUnlockSaved();
+  }
+
+  private async handleLocked(on: boolean) {
+    this.update({ locked: on });
+    const first = !this.lockSeen;
+    this.lockSeen = true;
+    if (!on) {
+      if (this.unlockTimer) clearTimeout(this.unlockTimer);
+      this.unlockTimer = null;
+      this.update({ unlocking: null });
+      return;
+    }
+    const { generation } = this;
+    await this.loadUnlockSaved();
+    const { unlockSaved, unlocking, remoteWindows, unattended } = this.state;
+    const possible = !remoteWindows || unattended;
+    // Only once, and only if it was locked before we came: a wrong password
+    // tried over and over would lock the account, and a user who just locked
+    // the screen wants it locked.
+    if (generation === this.generation && first && unlockSaved && possible && unlocking === null) {
+      await this.unlock('', false);
+    }
+  }
+
+  dismissNotice() {
+    this.update({ notice: null });
   }
 
   setSound(on: boolean) {
@@ -198,75 +385,149 @@ export class RemoteSession {
     this.send({ t: 'privacy', on });
   }
 
+  private get wakeKey() {
+    return `gwshell-remote-wake-${this.sessionId}`;
+  }
+
+  /** Known once we were connected to this computer before. */
+  wakeAddresses(): string[] {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(this.wakeKey) ?? '[]');
+      return Array.isArray(saved) ? saved.filter((a) => typeof a === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** The display of the main picture. */
+  shownDisplay(): RemoteDisplay | undefined {
+    const { displays, prefs } = this.state;
+    return (
+      displays.find((d) => d.id === prefs.display) ?? displays.find((d) => d.primary) ?? displays[0]
+    );
+  }
+
+  get mini(): boolean {
+    return this.state.windows.some((w) => w.mini);
+  }
+
+  /** Show a display in a window of its own; without one, the mini window. */
+  async openWindow(display: RemoteDisplay | null, title: string) {
+    const shown = display ?? this.shownDisplay();
+    if (!shown) return;
+    const { remoteMac, viewOnly, notes } = this.state;
+    const { tabId, sessionId } = this;
+    const mini = display === null;
+    const setup: ViewSetup = {
+      tabId,
+      sessionId,
+      display: shown,
+      mini,
+      remoteMac,
+      viewOnly,
+      notes,
+      theme: document.documentElement.dataset.theme ?? 'dark',
+    };
+    try {
+      await invoke('remote_window_open', {
+        tabId,
+        display: shown.id,
+        mini,
+        title,
+        aspect: shown.width / shown.height,
+        setup,
+      });
+    } catch (error) {
+      this.update({ notice: String(error) });
+    }
+  }
+
+  closeWindows(miniOnly: boolean) {
+    invoke('remote_windows_close', { tabId: this.tabId, miniOnly }).catch(() => {});
+  }
+
+  private handleWindows(windows: ViewWindow[]) {
+    const before = this.mini;
+    this.update({ windows });
+    if (this.mini === before) return;
+    // The mini window takes over the picture, and gives it back.
+    if (this.mini) this.send({ t: 'stop_video', view: 0 });
+    else this.startVideo();
+  }
+
   private startVideo() {
-    const { displays, prefs, status } = this.state;
-    if (status !== 'connected' || displays.length === 0) return;
-    const display =
-      displays.find((d) => d.id === prefs.display) ??
-      displays.find((d) => d.primary) ??
-      displays[0];
-    // Frames of the previous stream may still arrive; only a keyframe of the
-    // new one restarts decoding.
-    this.needKeyframe = true;
+    const { prefs, status } = this.state;
+    const display = this.shownDisplay();
+    // The same display cannot be captured twice.
+    if (status !== 'connected' || !display || this.mini) return;
+    this.picture.restart();
     this.send({
       t: 'start_video',
+      view: 0,
       display: display.id,
       max_fps: prefs.fps,
-      max_bitrate_kbps: prefs.bitrateKbps,
+      max_bitrate_kbps: bitrateFor(prefs),
       max_edge: prefs.maxEdge,
       hevc: this.hevc,
     });
   }
 
-  /** Send now if idle; otherwise batch with whatever piles up meanwhile. */
-  send(message: RemoteMessage) {
+  send = (message: RemoteMessage) => {
     if (this.state.status !== 'connected') return;
-    enqueue(this.queue, message);
-    if (!this.sending) void this.flush();
-  }
-
-  private async flush() {
-    this.sending = true;
-    try {
-      while (this.queue.length > 0) {
-        const messages = this.queue;
-        this.queue = [];
-        await invoke('remote_send', { tabId: this.tabId, messages });
-      }
-    } catch {
-      // The exit event reports the lost connection.
-      this.queue = [];
-    } finally {
-      this.sending = false;
-    }
-  }
+    if (this.state.viewOnly && CONTROLLING.has(message.t)) return;
+    this.outbox.send(message);
+  };
 
   private handleEvent(event: HostEvent) {
-    if (event.t === 'displays') {
+    if (event.t === 'asking') {
+      this.update({ status: 'asking' });
+    } else if (event.t === 'displays') {
       this.update({
         displays: event.displays,
         remoteMac: event.os === 'macos',
         remoteWindows: event.os === 'windows',
+        unattended: event.unattended === true,
+        shell: event.shell === true,
+        notes: event.notes === true,
+        // Only now has a reconnection really worked.
+        retry: 0,
       });
-      this.startVideo();
+      this.restarting = false;
+      if (event.wake?.length) localStorage.setItem(this.wakeKey, JSON.stringify(event.wake));
+      if (this.state.status === 'asking') this.begin();
+      else this.startVideo();
     } else if (event.t === 'cursor') {
-      this.canvas.style.cursor = cursorCss(event.cursor);
+      this.picture.canvas.style.cursor = cursorCss(event.cursor);
     } else if (event.t === 'privacy') {
       this.update({ privacy: event.on });
+    } else if (event.t === 'locked') {
+      void this.handleLocked(event.on);
+    } else if (event.t === 'silence') {
+      this.update({ silent: event.on });
     } else if (event.t === 'route') {
       if (event.relayed !== this.state.relayed) this.update({ relayed: event.relayed });
     } else if (event.t === 'error') {
+      if (event.message.startsWith('power_failed')) this.restarting = false;
+      // It was unlocked in the meantime, so there is nothing to report.
+      if (event.message === 'not_locked') return;
       this.update({ notice: event.message });
     } else if (event.t === 'pong') {
       const rttMs = Math.max(0, performance.now() - event.sent_us / 1000);
-      this.update({ stats: { ...this.state.stats, rttMs } });
+      this.unanswered = 0;
+      this.rtts.count += 1;
+      this.rtts.sum += rttMs;
+      const rttAverage = this.rtts.sum / this.rtts.count;
+      const rttMax = Math.max(this.state.stats.rttMax ?? 0, rttMs);
+      this.update({ stats: { ...this.state.stats, rttMs, rttAverage, rttMax } });
     }
   }
 
-  private handleExit() {
-    const { notice } = this.state;
+  private handleExit(lost: boolean) {
+    const { notice, retry } = this.state;
+    if ((lost || this.restarting || retry > 0) && this.retry(notice)) return;
     this.teardown();
-    this.update({ status: 'closed', error: notice });
+    this.closeWindows(false);
+    this.update({ status: 'closed', retry: 0, error: notice });
   }
 
   private handleFrame(buffer: ArrayBuffer) {
@@ -275,113 +536,28 @@ export class RemoteSession {
       if (this.state.sound) this.audio.push(buffer);
       return;
     }
-    const frame = parseFrame(buffer);
-    if (!frame) return;
     this.bytes += buffer.byteLength;
-    const expected = this.nextSequence;
-    this.nextSequence = (frame.sequence + 1) >>> 0;
-    if (expected !== null && expected !== frame.sequence) this.needKeyframe = true;
-    if (this.decoder && this.decoder.decodeQueueSize > MAX_DECODE_QUEUE) this.needKeyframe = true;
-    if (this.needKeyframe && !frame.keyframe) {
-      this.askForKeyframe();
-      return;
-    }
-    try {
-      if (frame.keyframe) this.prepareDecoder(frame);
-      this.decoder?.decode(
-        new EncodedVideoChunk({
-          type: frame.keyframe ? 'key' : 'delta',
-          timestamp: frame.captureUs,
-          data: frame.data,
-        }),
-      );
-      this.needKeyframe = false;
-    } catch (error) {
-      console.error('Remote frame failed to decode:', error);
-      this.resetDecoder();
-      this.askForKeyframe();
-    }
-  }
-
-  private askForKeyframe() {
-    const now = performance.now();
-    if (now - this.keyframeAskedAt < KEYFRAME_RETRY_MS) return;
-    this.keyframeAskedAt = now;
-    this.send({ t: 'request_keyframe' });
-  }
-
-  private prepareDecoder(frame: RemoteFrame) {
-    const codec = codecString(frame.codec, frame.data);
-    if (!codec) throw new Error('keyframe without parameter sets');
-    const key = `${codec} ${frame.width}x${frame.height}`;
-    const behind = (this.decoder?.decodeQueueSize ?? 0) > MAX_DECODE_QUEUE;
-    if (this.decoder?.state === 'configured' && key === this.codec && !behind) return;
-    this.resetDecoder();
-    const decoder = new VideoDecoder({
-      output: (picture) => {
-        if (this.decoder === decoder) this.present(picture);
-        else picture.close();
-      },
-      error: (error) => {
-        if (this.decoder !== decoder) return;
-        console.error('Remote video decoder failed:', error);
-        this.resetDecoder();
-        this.askForKeyframe();
-      },
-    });
-    // No `description`: the stream is Annex-B with in-band parameter sets.
-    decoder.configure({
-      codec,
-      codedWidth: frame.width,
-      codedHeight: frame.height,
-      optimizeForLatency: true,
-    });
-    this.decoder = decoder;
-    this.codec = key;
-  }
-
-  private resetDecoder() {
-    const decoder = this.decoder;
-    this.decoder = null;
-    this.needKeyframe = true;
-    if (decoder && decoder.state !== 'closed') decoder.close();
-  }
-
-  /** Only the newest decoded picture is painted; older ones are skipped. */
-  private present(picture: VideoFrame) {
-    this.latest?.close();
-    this.latest = picture;
-    if (this.paintScheduled) return;
-    this.paintScheduled = true;
-    requestAnimationFrame(() => {
-      this.paintScheduled = false;
-      const frame = this.latest;
-      this.latest = null;
-      if (!frame) return;
-      const { displayWidth: width, displayHeight: height } = frame;
-      if (this.canvas.width !== width || this.canvas.height !== height) {
-        this.canvas.width = width;
-        this.canvas.height = height;
-      }
-      this.context?.drawImage(frame, 0, 0);
-      frame.close();
-      this.painted += 1;
-      if (!this.state.hasPicture) this.update({ hasPicture: true });
-    });
+    this.picture.push(buffer);
   }
 
   private tick() {
+    // Nothing is missing while the mini window has the picture.
+    const fps = this.state.displays.length > 0 && !this.mini ? this.picture.tick() : 0;
     this.update({
       stats: {
         ...this.state.stats,
-        fps: this.painted,
+        fps,
         kbps: Math.round((this.bytes * 8) / 1000),
-        codec: this.codec,
+        codec: this.picture.codec,
       },
     });
-    this.painted = 0;
     this.bytes = 0;
-    if (this.needKeyframe && this.state.displays.length > 0) this.askForKeyframe();
+    // QUIC itself takes half a minute to notice.
+    this.unanswered += 1;
+    if (this.unanswered > MAX_UNANSWERED) {
+      this.handleExit(true);
+      return;
+    }
     this.send({ t: 'ping', sent_us: Math.round(performance.now() * 1000) });
   }
 
@@ -389,21 +565,29 @@ export class RemoteSession {
     this.generation += 1;
     this.unlisten.forEach((off) => off());
     this.unlisten = [];
+    if (this.unlockTimer) clearTimeout(this.unlockTimer);
+    this.unlockTimer = null;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    this.resetDecoder();
+    this.picture.reset();
     this.audio.close();
-    this.latest?.close();
-    this.latest = null;
-    this.queue = [];
-    this.nextSequence = null;
-    this.keyframeAskedAt = 0;
+    this.outbox.clear();
     this.onConnected(false);
     invoke('remote_disconnect', { tabId: this.tabId }).catch(() => {});
   }
 
+  /** Stop trying to get a broken connection back. */
+  cancel() {
+    this.teardown();
+    this.closeWindows(false);
+    this.update({ status: 'closed', retry: 0, error: null });
+  }
+
   close() {
     this.teardown();
+    this.closeWindows(false);
     this.subscribers.clear();
   }
 }

@@ -99,7 +99,7 @@ impl Injector {
     /// Apply an input message; anything else is ignored.
     pub fn apply(&mut self, message: &Control) -> Result<(), String> {
         let result = match message {
-            Control::MouseMove { x, y } => {
+            Control::MouseMove { x, y, .. } => {
                 let (x, y) = self.area.locate(*x, *y);
                 self.enigo.move_mouse(x, y, Coordinate::Abs)
             }

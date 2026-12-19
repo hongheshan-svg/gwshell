@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import {
   EyeOff,
@@ -7,7 +8,12 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Network,
+  PictureInPicture2,
+  Power,
   RefreshCw,
+  SlidersHorizontal,
+  SquareTerminal,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -15,31 +21,53 @@ import type { TabInfo } from '../../types';
 import type { TranslationKeys } from '../../i18n';
 import { useConfirm } from '../../hooks/useConfirm';
 import { useAppStore } from '../../stores/appStore';
-import { remoteSession } from '../../lib/remoteDesktop/session';
+import { remoteSession, type RemoteState } from '../../lib/remoteDesktop/session';
+import { PadTracker } from '../../lib/remoteDesktop/gamepad';
+import { comboLabel, loadCombos, saveCombos } from '../../lib/remoteDesktop/combos';
+import { RemoteCombos } from './RemoteCombos';
 import { RemoteFilePanel } from './RemoteFilePanel';
-import { keyMessages, pointerPosition, wheelLines } from '../../lib/remoteDesktop/input';
-
-const LOCAL_MAC = navigator.userAgent.includes('Mac');
-const BUTTONS = ['left', 'middle', 'right', 'back', 'forward'] as const; // eslint-disable-line no-restricted-syntax -- literal tuple
+import { FPS_CHOICES, SIZES } from '../../lib/remoteDesktop/prefs';
+import { RemoteMenu } from './RemoteMenu';
+import { RemotePortsPanel } from './RemotePortsPanel';
+import { RemoteTerminalPanel } from './RemoteTerminalPanel';
+import { RemoteUnlockBar } from './RemoteUnlockBar';
+import { PenTools, type Pen } from './RemotePen';
+import { RemoteStage } from './RemoteStage';
 
 const ERROR_KEYS: Record<string, TranslationKeys> = {
   wrong_password: 'remote_err_wrong_password',
   too_many_attempts: 'remote_err_too_many_attempts',
   busy: 'remote_err_busy',
   declined: 'remote_err_declined',
+  no_answer: 'remote_err_no_answer',
+  notes_full: 'remote_err_notes_full',
+  device_not_found: 'remote_err_not_found',
+  lookup_timeout: 'remote_err_lookup',
   host_unverified: 'remote_err_host_unverified',
   password_required: 'remote_err_password_required',
   clipboard_files_too_large: 'remote_err_clipboard_files',
+  no_gamepad_driver: 'remote_err_gamepad_driver',
+  no_gamepad_permission: 'remote_err_gamepad_permission',
+  no_gamepad_support: 'remote_err_gamepad_support',
+  password_not_saved: 'remote_err_password_not_saved',
+  needs_unattended: 'remote_locked_stuck',
+  no_silence: 'remote_err_silence',
+  shell_disabled: 'remote_err_shell',
   no_privacy_screen: 'remote_err_privacy',
   no_decoder: 'remote_err_no_decoder',
 };
+const WAITING: Partial<Record<RemoteState['status'], TranslationKeys>> = {
+  asking: 'remote_asking',
+  connected: 'remote_waiting_picture',
+};
 const ASK_PASSWORD = new Set(['wrong_password', 'password_required']);
 
-const QUALITY: { id: string; label: TranslationKeys; maxEdge: number; bitrateKbps: number }[] = [
-  { id: 'native', label: 'remote_quality_native', maxEdge: 0, bitrateKbps: 40_000 },
-  { id: 'balanced', label: 'remote_quality_balanced', maxEdge: 1920, bitrateKbps: 15_000 },
-  { id: 'saver', label: 'remote_quality_saver', maxEdge: 1280, bitrateKbps: 4_000 },
-];
+const SIZE_LABELS: Record<number, TranslationKeys | null> = {
+  0: 'remote_quality_native',
+  1920: 'remote_quality_balanced',
+  1280: 'remote_quality_saver',
+};
+const SIZE_NAMES: Record<number, string> = { 3840: '4K', 2560: '2K', 854: '480p' };
 
 /** Combinations the local system would swallow, as physical key codes. */
 const SPECIAL_KEYS: { label: string; mac: string[] | null; other: string[] | null }[] = [
@@ -65,6 +93,8 @@ export const RemoteDesktopView: React.FC<{
     queueMicrotask(() => updateTabConnected(tab.id, connected)),
   );
   const state = useSyncExternalStore(session.subscribe, session.snapshot);
+  const { canvas } = session.picture;
+  const resumeAudio = () => session.audio.resume();
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const confirm = useConfirm();
@@ -72,16 +102,11 @@ export const RemoteDesktopView: React.FC<{
   const [fullscreen, setFullscreen] = useState(false);
   const [captureFailed, setCaptureFailed] = useState(false);
   const [captured, setCaptured] = useState(false);
-  const [showFiles, setShowFiles] = useState(false);
-
-  useEffect(() => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    stage.appendChild(session.canvas);
-    return () => {
-      if (session.canvas.parentElement === stage) stage.removeChild(session.canvas);
-    };
-  }, [session]);
+  const [ownCombos, setOwnCombos] = useState(loadCombos);
+  const [pen, setPen] = useState<Pen | null>(null);
+  const [waking, setWaking] = useState<string | null>(null);
+  const [panel, setPanel] = useState<'files' | 'terminal' | 'ports' | 'menu' | null>(null);
+  const toggle = (name: typeof panel) => setPanel(panel === name ? null : name);
 
   useEffect(() => {
     if (isActive && state.status === 'connected') stageRef.current?.focus();
@@ -93,74 +118,26 @@ export const RemoteDesktopView: React.FC<{
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
-  // Native listeners: React registers wheel as passive, and preventDefault is
-  // needed to keep the page from scrolling or zooming.
+  // Controllers have no events for their buttons: they must be polled.
   useEffect(() => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      session.send({
-        t: 'scroll',
-        dx: wheelLines(e.deltaX, e.deltaMode),
-        dy: wheelLines(e.deltaY, e.deltaMode),
-      });
+    if (!isActive || state.status !== 'connected' || !navigator.getGamepads) return;
+    const tracker = new PadTracker();
+    const poll = () => {
+      tracker.poll(navigator.getGamepads(), document.hasFocus()).forEach((m) => session.send(m));
+      frame = requestAnimationFrame(poll);
     };
-    stage.addEventListener('wheel', onWheel, { passive: false });
-    return () => stage.removeEventListener('wheel', onWheel);
-  }, [session]);
+    let frame = requestAnimationFrame(poll);
+    return () => {
+      cancelAnimationFrame(frame);
+      tracker.poll([], false).forEach((m) => session.send(m));
+    };
+  }, [session, isActive, state.status]);
 
   useEffect(() => {
     const onChange = () => setCaptured(document.pointerLockElement === stageRef.current);
     document.addEventListener('pointerlockchange', onChange);
     return () => document.removeEventListener('pointerlockchange', onChange);
   }, []);
-
-  const move = useCallback(
-    (e: React.PointerEvent) => {
-      const stage = stageRef.current;
-      if (!stage) return;
-      if (document.pointerLockElement === stage) {
-        if (e.movementX !== 0 || e.movementY !== 0) {
-          session.send({ t: 'mouse_delta', dx: e.movementX, dy: e.movementY });
-        }
-        return;
-      }
-      const at = pointerPosition(
-        e.clientX,
-        e.clientY,
-        stage.getBoundingClientRect(),
-        session.canvas,
-      );
-      if (at) session.send({ t: 'mouse_move', ...at });
-    },
-    [session],
-  );
-
-  const press = (e: React.PointerEvent, down: boolean) => {
-    const button = BUTTONS[e.button];
-    if (!button) return;
-    e.preventDefault();
-    if (down) {
-      session.audio.resume();
-      stageRef.current?.focus();
-      // Keep receiving the drag, and its release, outside the picture.
-      if (!captured) stageRef.current?.setPointerCapture(e.pointerId);
-    }
-    move(e);
-    session.send({ t: 'mouse_button', button, down });
-  };
-
-  const key = (e: React.KeyboardEvent, down: boolean) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const messages = keyMessages(
-      { code: e.code, down, metaKey: e.metaKey },
-      LOCAL_MAC,
-      state.remoteMac,
-    );
-    messages.forEach((message) => session.send(message));
-  };
 
   const pressCombo = (codes: string[]) => {
     codes.forEach((code) => session.send({ t: 'key', code, down: true }));
@@ -184,29 +161,52 @@ export const RemoteDesktopView: React.FC<{
     }
   };
 
+  const ask = async (title: string, message: string) => {
+    // The dialog lives outside the element that is shown full screen.
+    if (document.fullscreenElement) await document.exitFullscreen();
+    return confirm({ title, message, danger: true });
+  };
+
   const lock = async () => {
-    if (state.remoteWindows) {
-      // The dialog lives outside the element that is shown full screen.
-      if (document.fullscreenElement) await document.exitFullscreen();
-      const ok = await confirm({
-        title: t('remote_lock'),
-        message: t('remote_lock_confirm'),
-        danger: true,
-      });
-      if (!ok) return;
-    }
+    const stuck = state.remoteWindows && !state.unattended;
+    if (stuck && !(await ask(t('remote_lock'), t('remote_lock_confirm')))) return;
     session.send({ t: 'lock' });
   };
 
-  const errorText = (code: string) => (ERROR_KEYS[code] ? t(ERROR_KEYS[code]) : code);
+  const wake = async () => {
+    try {
+      await invoke('remote_wake', { addresses: session.wakeAddresses() });
+      setWaking(t('remote_wake_sent'));
+    } catch (error) {
+      setWaking(String(error));
+    }
+  };
+
+  const errorText = (code: string) => {
+    if (ERROR_KEYS[code]) return t(ERROR_KEYS[code]);
+    if (code.startsWith('lookup_failed')) return `${t('remote_err_lookup')} (${code.slice(15)})`;
+    if (code.startsWith('power_failed')) return t('remote_err_power', { reason: code.slice(14) });
+    return code;
+  };
   const { stats, prefs } = state;
-  const quality = QUALITY.find((q) => q.maxEdge === prefs.maxEdge) ?? QUALITY[0];
+  const title = state.peerName || tab.title;
+  // One picture pixel per screen pixel, whatever the window's scaling.
+  useEffect(() => {
+    const { style } = canvas;
+    const scale = window.devicePixelRatio || 1;
+    style.width = prefs.actualSize ? `${canvas.width / scale}px` : '';
+    style.height = prefs.actualSize ? `${canvas.height / scale}px` : '';
+  }, [canvas, prefs.actualSize, stats, state.hasPicture]);
   const combos = SPECIAL_KEYS.flatMap((k) => {
     const codes = state.remoteMac ? k.mac : k.other;
     // Windows ignores this one when a program types it.
     if (state.remoteWindows && k.label === 'Ctrl+Alt+Del') return [];
     return codes ? [{ label: k.label, codes }] : [];
   });
+  for (const codes of ownCombos) {
+    const label = comboLabel(codes, state.remoteMac);
+    if (!combos.some((k) => k.label === label)) combos.push({ label, codes });
+  }
   const ended = state.status === 'failed' || state.status === 'closed';
   const askPassword = ended && state.error !== null && ASK_PASSWORD.has(state.error);
 
@@ -225,7 +225,11 @@ export const RemoteDesktopView: React.FC<{
             onChange={(e) => session.setPrefs({ display: Number(e.target.value) })}
           >
             {state.displays.map((d) => (
-              <option key={d.id} value={d.id}>
+              <option
+                key={d.id}
+                value={d.id}
+                disabled={state.windows.some((w) => w.display === d.id)}
+              >
                 {`${d.name} (${d.width}×${d.height})`}
               </option>
             ))}
@@ -233,24 +237,24 @@ export const RemoteDesktopView: React.FC<{
         )}
         <select
           aria-label={t('remote_quality')}
-          value={quality.id}
-          onChange={(e) => {
-            const next = QUALITY.find((q) => q.id === e.target.value);
-            if (next) session.setPrefs({ maxEdge: next.maxEdge, bitrateKbps: next.bitrateKbps });
-          }}
+          value={prefs.maxEdge}
+          onChange={(e) => session.setPrefs({ maxEdge: Number(e.target.value) })}
         >
-          {QUALITY.map((q) => (
-            <option key={q.id} value={q.id}>
-              {t(q.label)}
-            </option>
-          ))}
+          {SIZES.map(({ maxEdge }) => {
+            const label = SIZE_LABELS[maxEdge];
+            return (
+              <option key={maxEdge} value={maxEdge}>
+                {label ? t(label) : SIZE_NAMES[maxEdge]}
+              </option>
+            );
+          })}
         </select>
         <select
           aria-label={t('remote_fps')}
           value={prefs.fps}
           onChange={(e) => session.setPrefs({ fps: Number(e.target.value) })}
         >
-          {[30, 60, 120, 144].map((fps) => (
+          {FPS_CHOICES.map((fps) => (
             <option key={fps} value={fps}>{`${fps} FPS`}</option>
           ))}
         </select>
@@ -277,9 +281,9 @@ export const RemoteDesktopView: React.FC<{
         )}
         <span className="remote-stats">
           {state.status === 'connected' &&
-            `${session.canvas.width}×${session.canvas.height} · ${stats.fps} FPS · ${(
-              stats.kbps / 1000
-            ).toFixed(1)} Mbps${stats.rttMs === null ? '' : ` · ${Math.round(stats.rttMs)} ms`}`}
+            `${canvas.width}×${canvas.height} · ${stats.fps} FPS · ${(stats.kbps / 1000).toFixed(
+              1,
+            )} Mbps${stats.rttMs === null ? '' : ` · ${Math.round(stats.rttMs)} ms`}`}
         </span>
         <button
           type="button"
@@ -301,6 +305,23 @@ export const RemoteDesktopView: React.FC<{
         >
           <Gamepad2 size={14} />
         </button>
+        <PenTools
+          pen={pen}
+          disabled={state.status !== 'connected' || !state.notes}
+          onChange={setPen}
+          onClear={() => session.send({ t: 'clear_strokes' })}
+        />
+        <button
+          type="button"
+          disabled={state.status !== 'connected'}
+          onClick={() =>
+            session.mini ? session.closeWindows(true) : void session.openWindow(null, title)
+          }
+          aria-pressed={session.mini}
+          title={t('remote_mini')}
+        >
+          <PictureInPicture2 size={14} />
+        </button>
         <button
           type="button"
           disabled={state.status !== 'connected'}
@@ -321,11 +342,38 @@ export const RemoteDesktopView: React.FC<{
         <button
           type="button"
           disabled={state.status !== 'connected'}
-          onClick={() => setShowFiles(!showFiles)}
-          aria-pressed={showFiles}
+          onClick={() => toggle('files')}
+          aria-pressed={panel === 'files'}
           title={t('remote_files')}
         >
           <FolderOpen size={14} />
+        </button>
+        <button
+          type="button"
+          disabled={state.status !== 'connected' || !state.shell}
+          onClick={() => toggle('terminal')}
+          aria-pressed={panel === 'terminal'}
+          title={t(state.shell ? 'remote_terminal' : 'remote_err_shell')}
+        >
+          <SquareTerminal size={14} />
+        </button>
+        <button
+          type="button"
+          disabled={state.status !== 'connected' || !state.shell}
+          onClick={() => toggle('ports')}
+          aria-pressed={panel === 'ports'}
+          title={t(state.shell ? 'remote_ports' : 'remote_err_shell')}
+        >
+          <Network size={14} />
+        </button>
+        <button
+          type="button"
+          disabled={state.status !== 'connected'}
+          onClick={() => toggle('menu')}
+          aria-pressed={panel === 'menu'}
+          title={t('remote_more')}
+        >
+          <SlidersHorizontal size={14} />
         </button>
         <button
           type="button"
@@ -338,37 +386,97 @@ export const RemoteDesktopView: React.FC<{
       {state.notice && state.status === 'connected' && (
         <div className="remote-notice" role="status">
           {errorText(state.notice)}
+          <button type="button" onClick={() => session.dismissNotice()}>
+            {t('common.dismiss')}
+          </button>
         </div>
+      )}
+      {state.locked && state.status === 'connected' && (
+        <RemoteUnlockBar session={session} state={state} />
       )}
       {captureFailed && (
         <div className="remote-notice" role="status">
           {t('remote_game_mouse_failed')}
         </div>
       )}
-      <div
-        ref={stageRef}
-        className="remote-stage"
-        data-remote-input
-        tabIndex={0}
-        role="application"
-        aria-label={tab.title}
-        onPointerMove={move}
-        onPointerDown={(e) => press(e, true)}
-        onPointerUp={(e) => press(e, false)}
-        onContextMenu={(e) => e.preventDefault()}
-        onKeyDown={(e) => key(e, true)}
-        onKeyUp={(e) => key(e, false)}
-        onBlur={() => session.send({ t: 'release_all' })}
+      <RemoteStage
+        stageRef={stageRef}
+        canvas={canvas}
+        view={0}
+        remoteMac={state.remoteMac}
+        actualSize={prefs.actualSize}
+        label={tab.title}
+        pen={pen}
+        send={session.send}
+        onPress={resumeAudio}
       />
-      {showFiles && state.status === 'connected' && (
-        <RemoteFilePanel tabId={tab.id} isActive={isActive} onClose={() => setShowFiles(false)} />
+      {panel === 'files' && state.status === 'connected' && (
+        <RemoteFilePanel
+          session={session}
+          tabId={tab.id}
+          isActive={isActive}
+          ask={ask}
+          onClose={() => setPanel(null)}
+        />
       )}
-      {(ended || !state.hasPicture) && (
+      {panel === 'terminal' && state.status === 'connected' && (
+        <RemoteTerminalPanel tabId={tab.id} onClose={() => setPanel(null)} />
+      )}
+      {state.shell && state.status === 'connected' && (
+        <RemotePortsPanel
+          tabId={tab.id}
+          sessionId={tab.sessionId}
+          visible={panel === 'ports'}
+          onClose={() => setPanel(null)}
+        />
+      )}
+      {panel === 'menu' && state.status === 'connected' && (
+        <RemoteMenu session={session} state={state} title={title} ask={ask}>
+          <RemoteCombos
+            combos={ownCombos}
+            remoteMac={state.remoteMac}
+            onChange={(next) => {
+              saveCombos(next);
+              setOwnCombos(next);
+            }}
+          />
+        </RemoteMenu>
+      )}
+      {session.mini && state.status === 'connected' && (
+        <div className="remote-overlay">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              session.closeWindows(true);
+            }}
+          >
+            <span>{t('remote_mini_open')}</span>
+            <button type="submit" className="btn">
+              {t('remote_mini_back')}
+            </button>
+          </form>
+        </div>
+      )}
+      {(ended || (!state.hasPicture && !session.mini)) && (
         <div className="remote-overlay">
           {!ended && (
-            <span>
-              {t(state.status === 'connected' ? 'remote_waiting_picture' : 'remote_connecting')}
-            </span>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                session.cancel();
+              }}
+            >
+              <span role="status">
+                {state.retry > 0 && state.status === 'connecting'
+                  ? t('remote_reconnecting', { count: state.retry })
+                  : t(WAITING[state.status] ?? 'remote_connecting')}
+              </span>
+              {(state.retry > 0 || state.status === 'asking') && (
+                <button type="submit" className="btn">
+                  {t('remote_cancel')}
+                </button>
+              )}
+            </form>
           )}
           {ended && (
             <form
@@ -391,6 +499,17 @@ export const RemoteDesktopView: React.FC<{
               <button type="submit" className="btn btn-primary">
                 <RefreshCw size={14} /> {t('remote_reconnect')}
               </button>
+              {!askPassword && session.wakeAddresses().length > 0 && (
+                <button
+                  type="button"
+                  className="btn"
+                  title={t('remote_wake_hint')}
+                  onClick={() => void wake()}
+                >
+                  <Power size={14} /> {t('remote_wake')}
+                </button>
+              )}
+              {waking && <span role="status">{waking}</span>}
             </form>
           )}
         </div>
