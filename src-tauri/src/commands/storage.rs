@@ -153,6 +153,13 @@ pub async fn export_sessions_data(
     format: Option<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<usize, String> {
+    let full = format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("full"));
+    if full {
+        // It holds every secret, and a visitor could take it along.
+        state.remote.check_unguarded().await?;
+    }
     let state = state.inner().clone();
     tokio::task::spawn_blocking(move || -> Result<usize, String> {
         let mut sessions = state.db.get_sessions()?;
@@ -162,10 +169,7 @@ pub async fn export_sessions_data(
             let allow: HashSet<String> = ids.into_iter().collect();
             sessions.retain(|s| allow.contains(&s.id));
         }
-        if format
-            .as_deref()
-            .is_some_and(|f| f.eq_ignore_ascii_case("full"))
-        {
+        if full {
             // Sessions from the DB are already decrypted; bundle them with
             // their secrets and key files into a sealed full backup.
             let content = full_backup::build(&sessions, full_backup::read_key_file)?;

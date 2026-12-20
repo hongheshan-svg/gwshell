@@ -144,6 +144,8 @@ pub struct Request {
     pub join: bool,
     /// One of the user's own devices, which needs no password.
     pub member: bool,
+    /// Joining by account: the code to compare with the other screen.
+    pub compare: String,
 }
 
 type Teller = Arc<dyn Fn(Tell) + Send + Sync>;
@@ -155,6 +157,8 @@ enum Tell {
     Asked,
     /// The pairing code is no longer good.
     Pairing,
+    /// The state of the account sign-in changed.
+    Account,
 }
 
 struct Asking {
@@ -320,6 +324,8 @@ pub struct RemoteManager {
     leftovers: Mutex<HashMap<String, Leftover>>,
     /// The user's own computers, which trust each other.
     pub devices: Arc<Devices>,
+    /// The sign-in that lets the user's computers find each other.
+    account: account_api::AccountState,
     /// Accepts connections for `DEVICES_ALPN` while hosting is off.
     door: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Not the app's handle itself: dropping one links the whole window
@@ -639,6 +645,7 @@ impl RemoteManager {
             tokio::spawn(async move { endpoint.close().await });
         }
         self.arrange(state, app, config, servers).await?;
+        self.account_resume(state).await;
         let _ = app.emit(HOST_EVENT, ());
         Ok(())
     }
@@ -819,6 +826,26 @@ impl RemoteManager {
     /// Replace the one-time password.
     pub fn renew_code(&self) {
         self.visitors.lock().renew();
+    }
+
+    /// Give this computer another device code, for when the old one got into
+    /// the wrong hands: whoever knows it can disturb connecting by it.
+    pub async fn new_device_code(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        app: &AppHandle,
+    ) -> Result<(), String> {
+        let _change = self.host_change.lock().await;
+        self.check_unguarded().await?;
+        let (config, servers) = blocking(state, |db| {
+            let mut config = load_config(db)?;
+            config.code = rendezvous::new_code()?;
+            Ok((config, load_servers(db)?))
+        })
+        .await?;
+        self.arrange(state, app, config, servers).await?;
+        let _ = app.emit(HOST_EVENT, ());
+        Ok(())
     }
 
     /// Set the next one-time password by hand.
@@ -1016,7 +1043,7 @@ impl RemoteManager {
             let (manager, notify) = (self.clone(), notify.clone());
             tokio::spawn(async move {
                 // Strangers may open connections; bound the unauthenticated ones.
-                let slots = Arc::new(tokio::sync::Semaphore::new(8));
+                let slots = Arc::new(tokio::sync::Semaphore::new(32));
                 while let Some(incoming) = endpoint.accept().await {
                     let Ok(slot) = slots.clone().try_acquire_owned() else {
                         incoming.refuse();
@@ -1206,6 +1233,7 @@ impl RemoteManager {
                 left: 0,
                 join: false,
                 member: link.member,
+                compare: String::new(),
             },
             until,
             answer,
@@ -1534,6 +1562,7 @@ impl RemoteManager {
         });
         let files_from = connection.clone();
         let reader = tokio::spawn(async move {
+            let mut pulling: Option<tokio::task::JoinHandle<()>> = None;
             while let Ok(message) = read_message(&mut control_rx, MAX_CONTROL_LEN).await {
                 match message {
                     Control::ClipboardText { text } => {
@@ -1544,12 +1573,17 @@ impl RemoteManager {
                     Control::ClipboardFiles { files } => {
                         let Some(inbox) = inbox.clone() else { continue };
                         let (from, complain) = (files_from.clone(), complain.clone());
-                        tokio::spawn(async move {
+                        let pull = tokio::spawn(async move {
                             match bulk::pull_clipboard(&from, files).await {
                                 Ok(paths) => inbox.set(Clip::Files(paths)),
                                 Err(error) => complain(error),
                             }
                         });
+                        // Only the latest copy counts, and one at a time keeps
+                        // a host from filling this disk.
+                        if let Some(old) = pulling.replace(pull) {
+                            old.abort();
+                        }
                     }
                     Control::Pong { sent_us } => {
                         on_control(Control::Pong { sent_us });
@@ -1739,7 +1773,7 @@ impl RemoteManager {
                     .allow_saved(&presence::System, confirm, guarded, target, reason)
                     .await?;
                 // Somebody may have connected while the prompt was open.
-                if confirm && self.guarded().await {
+                if self.guarded().await {
                     return Err("being_controlled".into());
                 }
                 let key = unlock_key(&session_id);
@@ -2362,3 +2396,6 @@ mod tests {
 #[path = "manager_devices.rs"]
 mod devices_api;
 pub use devices_api::{DevicesView, PairingView};
+#[path = "manager_account.rs"]
+mod account_api;
+pub use account_api::AccountView;

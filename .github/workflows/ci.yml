@@ -54,6 +54,7 @@ jobs:
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
       backend: ${{ steps.filter.outputs.backend }}
+      server: ${{ steps.filter.outputs.server }}
     steps:
       - if: github.event_name == 'pull_request'
         uses: actions/checkout@v5
@@ -83,6 +84,8 @@ jobs:
             backend:
               - 'src-tauri/**'
               - '.github/workflows/ci.yml'
+            server:
+              - 'server/**'
 
   frontend:
     name: Frontend (format, lint, build, smoke, tests)
@@ -186,3 +189,25 @@ jobs:
       - name: Cargo test
         working-directory: src-tauri
         run: cargo test --locked
+
+  # The optional login server: a small crate of its own that rarely changes.
+  server:
+    name: Login server
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: Format, clippy, tests
+        working-directory: server
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked

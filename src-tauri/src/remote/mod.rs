@@ -4,6 +4,7 @@
 //! endpoint id. `auth` then proves knowledge of the access password without
 //! ever sending it, and `protocol` defines what crosses the connection.
 
+pub mod account;
 pub mod apps;
 pub mod auth;
 pub mod awake;

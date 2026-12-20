@@ -2,6 +2,7 @@
 //! loopback as an HTTP proxy that passes every connection on to it.
 
 use crate::ssh::socks5_handshake;
+use base64::prelude::{Engine, BASE64_STANDARD};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -14,19 +15,46 @@ use tokio::time::timeout;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEAD: usize = 8 * 1024;
 
+/// Where a bridge listens, and the password that keeps other programs and
+/// users of this computer out of the proxy behind it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bridge {
+    address: SocketAddr,
+    secret: String,
+}
+
+impl Bridge {
+    /// As the address of an HTTP proxy.
+    pub fn url(&self) -> String {
+        format!("http://{USER}:{}@{}", self.secret, self.address)
+    }
+
+    /// The header by which iroh and reqwest show the password.
+    fn expected(&self) -> String {
+        let login = BASE64_STANDARD.encode(format!("{USER}:{}", self.secret));
+        format!("Basic {login}")
+    }
+}
+
+const USER: &str = "gwshell";
+
 /// Bridges by the proxy they lead to. They last as long as the app.
-static BRIDGES: LazyLock<Mutex<HashMap<String, SocketAddr>>> = LazyLock::new(Mutex::default);
+static BRIDGES: LazyLock<Mutex<HashMap<String, Bridge>>> = LazyLock::new(Mutex::default);
 
 /// The HTTP proxy that stands in for the SOCKS5 proxy at `proxy`
 /// ("host:port"). Needs a Tokio runtime.
-pub fn bridge(proxy: &str) -> std::io::Result<SocketAddr> {
+pub fn bridge(proxy: &str) -> std::io::Result<Bridge> {
     let mut bridges = BRIDGES.lock();
-    if let Some(address) = bridges.get(proxy) {
-        return Ok(*address);
+    if let Some(bridge) = bridges.get(proxy) {
+        return Ok(bridge.clone());
     }
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
-    let address = listener.local_addr()?;
+    let bridge = Bridge {
+        address: listener.local_addr()?,
+        secret: uuid::Uuid::new_v4().simple().to_string(),
+    };
+    let expected = bridge.expected();
     let listener = TcpListener::from_std(listener)?;
     let target = proxy.to_string();
     tokio::spawn(async move {
@@ -36,17 +64,17 @@ pub fn bridge(proxy: &str) -> std::io::Result<SocketAddr> {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             };
-            let target = target.clone();
-            tokio::spawn(async move { pass_on(stream, &target).await });
+            let (target, expected) = (target.clone(), expected.clone());
+            tokio::spawn(async move { pass_on(stream, &target, &expected).await });
         }
     });
-    bridges.insert(proxy.into(), address);
-    Ok(address)
+    bridges.insert(proxy.into(), bridge.clone());
+    Ok(bridge)
 }
 
-async fn pass_on(mut near: TcpStream, proxy: &str) {
+async fn pass_on(mut near: TcpStream, proxy: &str, expected: &str) {
     let far = timeout(SETUP_TIMEOUT, async {
-        let (host, port) = requested(&mut near).await?;
+        let (host, port) = requested(&mut near, expected).await?;
         let mut far = TcpStream::connect(proxy).await.map_err(|e| e.to_string())?;
         socks5_handshake(&mut far, &host, port, None).await?;
         Ok::<_, String>(far)
@@ -66,7 +94,7 @@ async fn pass_on(mut near: TcpStream, proxy: &str) {
 }
 
 /// Reads `CONNECT host:port` and the headers, and not a byte more.
-async fn requested(stream: &mut TcpStream) -> Result<(String, u16), String> {
+async fn requested(stream: &mut TcpStream, expected: &str) -> Result<(String, u16), String> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         if head.len() >= MAX_HEAD {
@@ -74,7 +102,19 @@ async fn requested(stream: &mut TcpStream) -> Result<(String, u16), String> {
         }
         head.push(stream.read_u8().await.map_err(|e| e.to_string())?);
     }
-    target(&String::from_utf8_lossy(&head)).ok_or_else(|| "not a CONNECT request".into())
+    let head = String::from_utf8_lossy(&head);
+    if !is_allowed(&head, expected) {
+        return Err("wrong password for the proxy".into());
+    }
+    target(&head).ok_or_else(|| "not a CONNECT request".into())
+}
+
+fn is_allowed(head: &str, expected: &str) -> bool {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| {
+            name.eq_ignore_ascii_case("proxy-authorization") && value.trim() == expected
+        })
 }
 
 fn target(head: &str) -> Option<(String, u16)> {
@@ -125,9 +165,21 @@ mod tests {
         });
         let http = bridge(&address).unwrap();
         assert_eq!(bridge(&address).unwrap(), http, "one is enough");
-        let mut stream = TcpStream::connect(http).await.unwrap();
+        // Another program on this computer gets nowhere.
+        for header in ["", "Proxy-Authorization: Basic eDp5\r\n"] {
+            let mut stream = TcpStream::connect(http.address).await.unwrap();
+            let request = format!("CONNECT relay.org:443 HTTP/1.1\r\n{header}\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = [0; 12];
+            stream.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"HTTP/1.1 502");
+        }
+        let login = http.expected();
+        let request =
+            format!("CONNECT relay.org:443 HTTP/1.1\r\nproxy-authorization: {login}\r\n\r\n");
+        let mut stream = TcpStream::connect(http.address).await.unwrap();
         stream
-            .write_all(b"CONNECT relay.org:443 HTTP/1.1\r\n\r\nping")
+            .write_all(format!("{request}ping").as_bytes())
             .await
             .unwrap();
         let mut answer = [0; 23];
@@ -136,11 +188,8 @@ mod tests {
         assert_eq!(seen.await.unwrap(), b"relay.org\x01\xbb");
 
         // Nothing listens there any more.
-        let mut stream = TcpStream::connect(http).await.unwrap();
-        stream
-            .write_all(b"CONNECT relay.org:443 HTTP/1.1\r\n\r\n")
-            .await
-            .unwrap();
+        let mut stream = TcpStream::connect(http.address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
         let mut answer = [0; 12];
         stream.read_exact(&mut answer).await.unwrap();
         assert_eq!(&answer, b"HTTP/1.1 502");

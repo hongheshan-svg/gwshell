@@ -16,6 +16,7 @@ use crate::remote::protocol::{
     read_message, write_message, Codec, Control, Cursor, Display, PowerAction, Secret, StrokePart,
     VideoHeader, MAX_CONTROL_LEN, MAX_VIEWS,
 };
+use crate::remote::terminal;
 use crate::remote::timer::Timer;
 use crate::remote::wake;
 use iroh::endpoint::{Connection, ConnectionError};
@@ -1051,9 +1052,11 @@ pub async fn run(
     );
     // Nobody may be here when it ends by itself.
     if ended_here && !left_idle {
-        // Ended from this side: its user is here, or the same controller is
-        // already coming back.
-        let _ = jobs.send(Job::LockAtEnd(false));
+        // Ended from this side: the same controller is already back, or the
+        // user here did it, who needs no lock. But the controller can click
+        // "Disconnect" too, so that does not undo what the host insists on.
+        let back = terminal::may_come_back(&connection);
+        let _ = jobs.send(Job::LockAtEnd(lock_at_end && !back));
     }
     reader.abort();
     transfers.abort();
@@ -1520,8 +1523,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_screen_locks_when_the_connection_goes_away() {
-        for (asked, by_host) in [(false, false), (true, false), (true, true)] {
-            let wanted = asked && !by_host;
+        // The last two: the host insists, and the controller may have clicked
+        // "Disconnect" there, or be back with a new connection.
+        for (asked, by_host, insists, back) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, true, true, false),
+            (false, true, true, true),
+        ] {
+            let wanted = (asked && !by_host) || (insists && !back);
             let (mut controller, host, _endpoints) = connected_pair().await;
             let platform = FakePlatform::default();
             let locked = platform.locked.clone();
@@ -1531,7 +1542,10 @@ mod tests {
                 Arc::new(platform),
                 None,
                 Rights::default(),
-                Desk::default(),
+                Desk {
+                    lock_at_end: insists,
+                    ..Default::default()
+                },
             ));
             for message in [
                 Control::LockAtEnd { on: true },
@@ -1556,7 +1570,11 @@ mod tests {
             } else {
                 &controller.connection
             };
-            closing.close(0u32.into(), b"gone");
+            if back {
+                terminal::replace(closing);
+            } else {
+                closing.close(0u32.into(), b"gone");
+            }
             running.await.unwrap().unwrap();
             // The worker finishes on a thread of its own.
             for _ in 0..100 {

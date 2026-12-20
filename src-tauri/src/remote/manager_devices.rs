@@ -10,6 +10,9 @@ use crate::remote::protocol::{DEVICES_ALPN, MEMBER_ALPN};
 use futures_util::FutureExt;
 
 const DEVICES_EVENT: &str = "remote-devices-changed";
+const ACCOUNT_EVENT: &str = "remote-account-changed";
+/// How long a person has to read the code on both screens.
+pub(super) const COMPARE_TIMEOUT: Duration = Duration::from_secs(90);
 /// After the app has started, so that starting it is not a burst of traffic.
 const FIRST_SYNC: Duration = Duration::from_secs(15);
 const SYNC_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -78,9 +81,27 @@ fn key_kept(db: &Database, name: &str) -> bool {
         })
 }
 
+/// A question on the screen; dropping it takes it away.
+struct Question<'a> {
+    manager: &'a RemoteManager,
+    id: u64,
+}
+
+impl Drop for Question<'_> {
+    fn drop(&mut self) {
+        let mut asking = self.manager.asking.lock();
+        asking.take_if(|a| a.request.id == self.id);
+        drop(asking);
+        self.manager.tell_the_user();
+    }
+}
+
 impl RemoteManager {
     /// What this computer is to the others, and whether its keys last.
-    async fn own(&self, state: &Arc<AppState>) -> Result<(Own, HostConfig, bool), String> {
+    pub(super) async fn own(
+        &self,
+        state: &Arc<AppState>,
+    ) -> Result<(Own, HostConfig, bool), String> {
         let found = blocking(state, |db| {
             let (identity, kept) = load_key(db, IDENTITY_KEY)?;
             let (relay, relay_kept) = load_key(db, RELAY_KEY)?;
@@ -111,7 +132,8 @@ impl RemoteManager {
                 alpns.push(MEMBER_ALPN.to_vec());
             }
         }
-        if self.devices.has_peers() || self.devices.pairing_active() {
+        if self.devices.has_peers() || self.devices.pairing_active() || self.devices.gate.is_open()
+        {
             alpns.push(DEVICES_ALPN.to_vec());
         }
         alpns
@@ -182,7 +204,7 @@ impl RemoteManager {
         let _ = devices_net::serve(endpoint, connection, &self.devices, &confirm).await;
     }
 
-    fn tell(&self, what: Tell) {
+    pub(super) fn tell(&self, what: Tell) {
         let tell = self.tell.lock().clone();
         if let Some(tell) = tell {
             tell(what);
@@ -196,6 +218,17 @@ impl RemoteManager {
     /// Let the user decide whether a computer that knew the pairing code may
     /// join. Anything but a yes in time is a no.
     async fn ask_join(&self, name: String) -> bool {
+        self.ask_join_with(name, String::new()).await
+    }
+
+    /// The same, with a code that both people compare.
+    pub(super) async fn ask_join_with(&self, name: String, compare: String) -> bool {
+        // Comparing takes a walk to the other computer.
+        let patience = if compare.is_empty() {
+            ASK_TIMEOUT
+        } else {
+            COMPARE_TIMEOUT
+        };
         let (answer, answered) = oneshot::channel();
         let id = self.asked.fetch_add(1, Ordering::Relaxed);
         {
@@ -213,15 +246,16 @@ impl RemoteManager {
                     left: 0,
                     join: true,
                     member: false,
+                    compare,
                 },
-                until: Instant::now() + ASK_TIMEOUT,
+                until: Instant::now() + patience,
                 answer,
             });
         }
+        // Also when the other computer gives up and this is dropped.
+        let _question = Question { manager: self, id };
         self.tell_the_user();
-        let verdict = tokio::time::timeout(ASK_TIMEOUT, answered).await;
-        self.asking.lock().take_if(|a| a.request.id == id);
-        self.tell_the_user();
+        let verdict = tokio::time::timeout(patience, answered).await;
         matches!(verdict, Ok(Ok(true)))
     }
 
@@ -303,6 +337,9 @@ impl RemoteManager {
             Tell::Pairing => {
                 let _ = window.emit(DEVICES_EVENT, ());
             }
+            Tell::Account => {
+                let _ = window.emit(ACCOUNT_EVENT, ());
+            }
         }));
         let saved = blocking(state, |db| {
             Ok((
@@ -344,6 +381,7 @@ impl RemoteManager {
             self.refresh_door(state).await;
             self.ensure_syncer(state, FIRST_SYNC);
         }
+        self.account_start(state).await;
     }
 
     /// After every change: store it, bring the saved sessions in line, end

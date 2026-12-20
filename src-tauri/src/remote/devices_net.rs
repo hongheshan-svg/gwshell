@@ -8,6 +8,7 @@
 //! computer showing the code says yes. Syncing is for members only: anybody
 //! else is turned away before a byte is read from them.
 
+use super::account::Gate;
 use super::auth::{Confirmation, Exchange};
 use super::devices::{
     clean_name, new_member_id, new_secret, parse_pairing, Group, Member, Outcome, Pairing, Wire,
@@ -111,6 +112,8 @@ pub struct Devices {
     leaving: AtomicBool,
     /// Asks the syncing task to go now.
     pub nudge: tokio::sync::Notify,
+    /// Who may ask to join by being signed in to the same account.
+    pub gate: Gate,
 }
 
 pub fn now_secs() -> u64 {
@@ -559,22 +562,56 @@ pub fn parse_stored(json: &str) -> Stored {
     serde_json::from_str(json).unwrap_or_default()
 }
 
+mod account_join;
+pub use account_join::{join_by_account, Compare};
+
 // ---- wire ----
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Msg {
-    PairHello { name: String, pake: Vec<u8> },
-    PairChallenge { pake: Vec<u8> },
-    PairProof { tag: Vec<u8> },
-    PairAccepted { tag: Vec<u8> },
+    PairHello {
+        name: String,
+        pake: Vec<u8>,
+    },
+    PairChallenge {
+        pake: Vec<u8>,
+    },
+    PairProof {
+        tag: Vec<u8>,
+    },
+    PairAccepted {
+        tag: Vec<u8>,
+    },
     PairJoin(Join),
-    PairVerdict { accepted: bool },
-    PairGroup { group: Wire, you: String },
+    PairVerdict {
+        accepted: bool,
+    },
+    PairGroup {
+        group: Wire,
+        you: String,
+    },
     PairDone,
-    SyncHello { group: Wire },
-    SyncReply { group: Wire },
-    Refused { reason: String },
+    /// Joining by account: the commitment comes before either value is shown.
+    AccountHello {
+        name: String,
+        commit: Vec<u8>,
+    },
+    AccountCommit {
+        commit: Vec<u8>,
+    },
+    AccountReveal {
+        nonce: Vec<u8>,
+    },
+    SyncHello {
+        group: Wire,
+    },
+    SyncReply {
+        group: Wire,
+    },
+    Refused {
+        reason: String,
+    },
 }
 
 /// What the joining computer says about itself, once it has the secret.
@@ -624,7 +661,7 @@ pub async fn serve(
 ) -> Result<(), String> {
     let result = if connection.alpn() == DEVICES_ALPN {
         timeout(
-            PAIRING_LIMIT,
+            account_join::LIMIT,
             serve_inner(endpoint, &connection, devices, confirm),
         )
         .await
@@ -651,8 +688,9 @@ async fn serve_inner(
     let member = devices
         .member_by_id(&peer)
         .filter(|m| m.member != devices.me());
-    // A stranger gets nothing, not even an answer, unless a code is shown.
-    if member.is_none() && !devices.pairing_active() {
+    // A stranger gets nothing, not even an answer, unless a code is shown or
+    // this computer is signed in for others of the account to ask.
+    if member.is_none() && !devices.pairing_active() && !devices.gate.is_open() {
         return Err(NOT_A_MEMBER.into());
     }
     let (mut tx, mut rx) = timeout(STEP, connection.accept_bi())
@@ -675,6 +713,20 @@ async fn serve_inner(
             let _ = tx.finish();
             Ok(())
         }
+        (Msg::AccountHello { name, commit }, None) => {
+            let own = devices.own().ok_or("not ready")?;
+            let mut host = Host {
+                endpoint,
+                devices,
+                own: &own,
+                confirm,
+                peer,
+                tx: &mut tx,
+                rx: &mut rx,
+            };
+            account_join::host(&mut host, name, commit).await
+        }
+        (Msg::PairHello { .. }, None) if !devices.pairing_active() => Err(NOT_A_MEMBER.into()),
         (Msg::PairHello { pake, .. }, None) => {
             let own = devices.own().ok_or("not ready")?;
             let (code, secret) = match devices.pairing_begin() {
@@ -700,7 +752,12 @@ async fn serve_inner(
                 tx: &mut tx,
                 rx: &mut rx,
             };
-            let result = pairing.run(pake, &code, &secret, &mut outcome).await;
+            let result = timeout(
+                PAIRING_LIMIT,
+                pairing.run(pake, &code, &secret, &mut outcome),
+            )
+            .await
+            .unwrap_or_else(|_| Err("timed out".into()));
             devices.pairing_end(outcome);
             result
         }
@@ -767,6 +824,11 @@ impl Host<'_> {
             let _ = self.tx.finish();
             return Err("declined".into());
         }
+        self.complete(join).await
+    }
+
+    /// The user said yes: take the computer in and hand it the list.
+    async fn complete(&mut self, join: Join) -> Result<(), String> {
         let prepared = match self.devices.prepare_join(self.own, &self.peer, &join) {
             Ok(prepared) => prepared,
             Err(reason) => {
@@ -873,10 +935,21 @@ async fn pair_on(
         code: own.code.clone(),
     });
     put(&mut tx, &join).await?;
+    finish_pair(&mut tx, &mut rx, own, devices, &host).await
+}
+
+/// After the join was sent: the other user answers, then the list comes.
+async fn finish_pair(
+    tx: &mut SendStream,
+    rx: &mut RecvStream,
+    own: &Own,
+    devices: &Devices,
+    host: &EndpointId,
+) -> Result<(), String> {
     // The other user has to answer first.
     let verdict = timeout(
-        Duration::from_secs(60),
-        read_message(&mut rx, MAX_HANDSHAKE_LEN),
+        Duration::from_secs(100),
+        read_message(rx, MAX_HANDSHAKE_LEN),
     )
     .await
     .map_err(|_| "timed out".to_string())??;
@@ -886,11 +959,11 @@ async fn pair_on(
         Msg::Refused { reason } => return Err(reason),
         _ => return Err("unexpected message".into()),
     }
-    let Msg::PairGroup { group, you } = next(&mut rx, MAX_MSG).await? else {
+    let Msg::PairGroup { group, you } = next(rx, MAX_MSG).await? else {
         return Err("expected the group".into());
     };
-    devices.join(own, &host, group, &you)?;
-    put(&mut tx, &Msg::PairDone).await?;
+    devices.join(own, host, group, &you)?;
+    put(tx, &Msg::PairDone).await?;
     let _ = tx.finish();
     Ok(())
 }
@@ -1421,5 +1494,16 @@ mod tests {
         assert!(!devices.in_group());
         devices.load(parse_stored("garbage"));
         assert!(!devices.in_group());
+    }
+
+    mod account_tests {
+        use super::*;
+        include!("devices_net/account_tests.rs");
+    }
+
+    mod account_e2e {
+        use super::account_tests::*;
+        use super::*;
+        include!("devices_net/account_e2e.rs");
     }
 }

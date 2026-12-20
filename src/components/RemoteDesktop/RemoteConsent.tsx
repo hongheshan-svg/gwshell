@@ -13,6 +13,8 @@ interface Request {
   join?: boolean;
   /** One of the user's own devices, connecting without a password. */
   member?: boolean;
+  /** Joining by account: the code that must be the same on both screens. */
+  compare?: string;
   /** Milliseconds left to answer. */
   left: number;
 }
@@ -83,7 +85,9 @@ export function RemoteConsent() {
         <div className="confirm-message">
           {t(
             request.join
-              ? 'remote_consent_join'
+              ? request.compare
+                ? 'remote_consent_join_account'
+                : 'remote_consent_join'
               : request.watch
                 ? 'remote_consent_watch'
                 : request.member
@@ -94,6 +98,11 @@ export function RemoteConsent() {
             { name: request.name },
           )}
         </div>
+        {request.join && request.compare && (
+          <div className="confirm-message">
+            <code style={{ fontSize: 22, userSelect: 'text' }}>{request.compare}</code>
+          </div>
+        )}
         <div className="confirm-actions">
           <button type="button" className="confirm-btn" onClick={() => answer(false)}>
             {t('remote_consent_decline', { count: seconds })}

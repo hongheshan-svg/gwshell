@@ -161,7 +161,9 @@ impl Incoming {
             return;
         }
         if !(0..=MOST_LOST).contains(&ahead) {
-            self.give_up(now, out);
+            while !self.early.is_empty() {
+                self.give_up(now, out);
+            }
             self.next = Some(sequence);
         }
         self.early.insert(sequence, piece.to_vec());
@@ -170,12 +172,17 @@ impl Incoming {
 
     /// Stop waiting for the piece that is due.
     pub fn give_up(&mut self, now: Instant, out: &mut impl FnMut(u32, &[i16; SAMPLES])) {
-        while let (Some(next), Some(first)) = (self.next, self.early.keys().next().copied()) {
-            if next == first {
-                break;
+        if let Some(next) = self.next {
+            // The numbers come from outside and wrap around, so only what lies
+            // just ahead counts: filling any other gap would take forever.
+            let ahead = |sequence: &u32| sequence.wrapping_sub(next);
+            self.early
+                .retain(|sequence, _| ahead(sequence) <= MOST_LOST as u32);
+            let gap = self.early.keys().map(ahead).min().unwrap_or(0);
+            for lost in 0..gap {
+                out(next.wrapping_add(lost), &self.decoder.decode(None));
             }
-            out(next, &self.decoder.decode(None));
-            self.next = Some(next.wrapping_add(1));
+            self.next = Some(next.wrapping_add(gap));
         }
         self.drain(now, out);
     }
@@ -267,6 +274,30 @@ mod tests {
         }
         assert_eq!(order, [0, 1, 400, 401, 0, 1]);
         assert_eq!(incoming.deadline(), None);
+    }
+
+    #[test]
+    fn wild_jumps_are_not_filled_in() {
+        let start = Instant::now();
+        let runs: [&[u32]; 3] = [
+            &[0, 3, 5, 1_000_000],
+            &[u32::MAX - 2, 0, u32::MAX, 3, 2],
+            &[7, 9, 12, 15, 0x8000_0007, 2, 4],
+        ];
+        for sequences in runs {
+            let mut incoming = Incoming::new().unwrap();
+            let mut heard = 0;
+            for (i, sequence) in sequences.iter().enumerate() {
+                let now = start + Duration::from_millis(i as u64);
+                incoming.take(now, *sequence, &[], &mut |_, _| heard += 1);
+            }
+            // One gap at a time, and no more gaps than pieces may be early.
+            for _ in 0..=MOST_LOST {
+                incoming.give_up(start + PATIENCE, &mut |_, _| heard += 1);
+            }
+            assert!(heard < 40, "{heard} pieces from {sequences:?}");
+            assert!(incoming.early.is_empty() && incoming.deadline().is_none());
+        }
     }
 
     #[test]

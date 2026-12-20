@@ -1,0 +1,29 @@
+[package]
+name = "gwshell-login-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+description = "Optional login helper for GWShell: lets a person's computers find each other after a WeChat sign-in. It never decides who may join."
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "form"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+tower-http = { version = "0.6", default-features = false, features = ["limit", "timeout", "set-header"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"
+ed25519-dalek = "3"
+getrandom = "0.2"
+hex = "0.4"
+base64 = "0.22"
+subtle = "2"
+parking_lot = "0.12"
+
+[dev-dependencies]
+parking_lot = "0.12"
+hex = "0.4"
+tokio = { version = "1", features = ["full"] }
