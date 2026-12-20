@@ -4,6 +4,7 @@
 
 use super::software::Picture;
 use super::stills::unpitch;
+use super::windows_hdr::{self, ToneMapper};
 use super::{EncodedFrame, EncoderConfig};
 use crate::remote::protocol::Codec;
 use std::mem::ManuallyDrop;
@@ -52,6 +53,9 @@ pub struct Source {
     pub height: u32,
     /// Quarter turns clockwise.
     pub quarter_turns: u32,
+    /// Pictures come as FP16 scRGB from a display in HDR; the factor that
+    /// makes the white of SDR programs 1.0. None for the usual 8-bit ones.
+    pub hdr: Option<f32>,
 }
 
 /// Scales BGRA pictures and converts them to NV12 on the GPU.
@@ -66,6 +70,8 @@ struct Converter {
     next: usize,
     /// For readable copies of `source`, made when first needed.
     staging: Option<ID3D11Texture2D>,
+    /// Makes `source` from an HDR desktop.
+    tone: Option<ToneMapper>,
 }
 
 fn texture(
@@ -168,6 +174,19 @@ impl Converter {
                     Ok((target, view.ok_or(E_POINTER)?))
                 })
                 .collect::<Win<Vec<_>>>()?;
+            let tone = source
+                .hdr
+                .map(|scale| {
+                    ToneMapper::new(
+                        device,
+                        &context,
+                        &picture,
+                        source.width,
+                        source.height,
+                        scale,
+                    )
+                })
+                .transpose()?;
             Ok(Self {
                 device: device.clone(),
                 context,
@@ -178,6 +197,7 @@ impl Converter {
                 pool,
                 next: 0,
                 staging: None,
+                tone,
             })
         }
     }
@@ -205,7 +225,7 @@ impl Converter {
 }
 
 /// Whether a texture of the desktop is in the format the pictures are made
-/// from. A desktop in HDR is not, and its colours would be wrong.
+/// from. An FP16 desktop of a display in HDR is not, and is first tone mapped.
 pub fn is_bgra8(texture: &ID3D11Texture2D) -> bool {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc` outlives the call.
@@ -418,12 +438,28 @@ impl Encoder {
     }
 
     /// Replace the current picture. It may be encoded any number of times.
-    pub fn load(&self, picture: &ID3D11Texture2D) {
+    /// False if it is in a format that cannot be shown right: the previous
+    /// picture stays.
+    pub fn load(&self, picture: &ID3D11Texture2D) -> bool {
+        let converter = &self.converter;
+        if let Some(tone) = &converter.tone {
+            if windows_hdr::is_fp16(picture) {
+                tone.draw(picture);
+                return true;
+            }
+        }
+        if !is_bgra8(picture) {
+            return false;
+        }
         // SAFETY: same device, size and format, as `Source` described it.
-        unsafe {
-            self.converter
-                .context
-                .CopyResource(&self.converter.source, picture);
+        unsafe { converter.context.CopyResource(&converter.source, picture) };
+        true
+    }
+
+    /// The user changed how bright SDR programs are.
+    pub fn set_hdr_scale(&mut self, scale: f32) {
+        if let Some(tone) = &mut self.converter.tone {
+            tone.set_scale(scale);
         }
     }
 
@@ -667,6 +703,7 @@ pub fn supports_hevc() -> bool {
         width: 1920,
         height: 1080,
         quarter_turns: 0,
+        hdr: None,
     };
     default_device()
         .map_err(|e| e.to_string())
@@ -694,6 +731,7 @@ mod tests {
                 width,
                 height,
                 quarter_turns: 0,
+                hdr: None,
             };
             let config = EncoderConfig {
                 codec,
