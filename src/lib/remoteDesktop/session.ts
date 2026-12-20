@@ -440,6 +440,7 @@ export class RemoteSession {
       };
       const how = {
         relay_only: this.state.prefs.relayOnly,
+        direct_only: this.state.prefs.directOnly,
         take_over: this.takingOver,
         watch: this.wantsToWatch,
       };
@@ -523,7 +524,8 @@ export class RemoteSession {
     if (picture(prefs) !== picture(before) || slowEdge !== this.state.slowEdge) this.startVideo();
     if (prefs.hostSize !== before.hostSize || prefs.display !== before.display) this.applySize();
     // Which way to go is settled when connecting.
-    if (prefs.relayOnly !== before.relayOnly && this.state.status === 'connected') {
+    const route = (p: VideoPrefs) => [p.relayOnly, p.directOnly].join();
+    if (route(prefs) !== route(before) && this.state.status === 'connected') {
       void this.connect(this.password, this.wantsToWatch ? 'watch' : 'control');
     }
   }

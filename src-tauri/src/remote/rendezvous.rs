@@ -63,7 +63,7 @@ fn derive_key(code: &str) -> Result<SecretKey, String> {
     Ok(SecretKey::from_bytes(&key))
 }
 
-async fn key_for(code: &str) -> Result<SecretKey, String> {
+pub async fn key_for(code: &str) -> Result<SecretKey, String> {
     let code = code.to_string();
     tokio::task::spawn_blocking(move || derive_key(&code))
         .await
@@ -144,7 +144,11 @@ pub async fn publish(servers: &Servers, host: EndpointId, code: &str) -> Result<
 }
 
 pub async fn resolve(servers: &Servers, code: &str) -> Result<EndpointId, String> {
-    let key = key_for(code).await?.public();
+    resolve_key(servers, key_for(code).await?.public()).await
+}
+
+/// The same for a code that has been stretched already.
+pub async fn resolve_key(servers: &Servers, key: EndpointId) -> Result<EndpointId, String> {
     let payload = request(servers, Method::GET, key, Vec::new()).await?;
     // Checks the signature, so the server cannot make anything up.
     let packet = SignedPacket::from_relay_payload(&key, &payload)

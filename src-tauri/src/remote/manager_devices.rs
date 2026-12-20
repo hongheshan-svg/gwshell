@@ -265,8 +265,9 @@ impl RemoteManager {
         &self,
         endpoint: &Endpoint,
         member: &str,
+        typed: Option<&(String, u16)>,
         name: &str,
-        wish: Wish,
+        how: Connecting,
     ) -> Result<Link, String> {
         // Whoever controls this computer, perhaps let in only once, must not
         // go on from here to all the others.
@@ -280,13 +281,35 @@ impl RemoteManager {
             .parse()
             .map_err(|_| "member_unknown".to_string())?;
         let connection = link::keep_trying(|| async {
-            link::dial_with(endpoint, target.into(), MEMBER_ALPN)
-                .await
-                .map_err(describe)
+            let typed = match typed {
+                Some(address) => nearby::look_up(address).await,
+                None => Vec::new(),
+            };
+            let dial = |host| async {
+                link::dial_with(endpoint, host, MEMBER_ALPN)
+                    .await
+                    .map_err(describe)
+            };
+            if how.relay_only {
+                return dial(target.into()).await;
+            }
+            let near = async {
+                let host = nearby::find(target, typed.clone())
+                    .await
+                    .ok_or("not near")?;
+                // Nobody else needs no password.
+                if host.id != target {
+                    return Err("not near".into());
+                }
+                dial(host).await
+            };
+            let far = dial(nearby::expected(target, &typed));
+            either(near, far).await
         })
         .await?;
+        how.check(&connection).await?;
         // Whoever answered is the endpoint id we asked for: iroh checks that.
-        link::introduce_member(connection, name, wish)
+        link::introduce_member(connection, name, how.wish())
             .await
             .map_err(describe)
     }

@@ -40,6 +40,7 @@ interface HostStatus {
   idle_minutes: number;
   lock_at_end: boolean;
   wake_helper: boolean;
+  nearby: boolean;
   /** Somebody controls this computer, so there is nothing to see or change. */
   guarded: boolean;
   temporary_password: string | null;
@@ -68,6 +69,7 @@ type HostOptions = Pick<
   | 'idle_minutes'
   | 'lock_at_end'
   | 'wake_helper'
+  | 'nearby'
 >;
 type Switch = Exclude<keyof HostOptions, 'idle_minutes'>;
 
@@ -272,6 +274,7 @@ export const RemoteHostSection: React.FC = () => {
       idle_minutes,
       lock_at_end,
       wake_helper,
+      nearby,
     } = status;
     const options: HostOptions = {
       enabled,
@@ -288,6 +291,7 @@ export const RemoteHostSection: React.FC = () => {
       idle_minutes,
       lock_at_end,
       wake_helper,
+      nearby,
       ...patch,
     };
     return run(() => invoke('remote_host_configure', { options, password: newPassword }));
@@ -438,6 +442,7 @@ export const RemoteHostSection: React.FC = () => {
           {option('keep_awake', 'remote_host_awake', 'remote_host_awake_desc')}
           {option('lock_at_end', 'remote_host_lock_at_end', 'remote_host_lock_at_end_desc')}
           <RemoteDimRow />
+          {option('nearby', 'remote_host_nearby', 'remote_host_nearby_desc')}
           {!status.unattended &&
             option('wake_helper', 'remote_host_wake_helper', 'remote_host_wake_helper_desc')}
           {!status.unattended && (
@@ -522,6 +527,7 @@ export const RemoteHostSection: React.FC = () => {
       {(error ?? status.error) && (
         <div className="settings-desc" role="alert">
           {error ?? status.error}
+          {!error && status.nearby && status.enabled && <div>{t('remote_host_nearby_only')}</div>}
         </div>
       )}
       <RemoteLog guarded={status.guarded} />

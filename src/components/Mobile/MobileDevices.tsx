@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { Monitor, RefreshCw } from 'lucide-react';
 import { useConfirm } from '../../hooks/useConfirm';
 import { useAppStore } from '../../stores/appStore';
+import { isDirectAddress } from '../../lib/remoteDesktop/prefs';
 import type { SessionConfig } from '../../types';
 import {
   addedBy,
@@ -34,6 +35,7 @@ export const MobileDevices: React.FC<{ onOpen: (sessionId: string, title: string
   const [busy, setBusy] = useState(false);
   const [pairing, setPairing] = useState('');
   const [code, setCode] = useState('');
+  const [address, setAddress] = useState('');
   const [password, setPassword] = useState('');
 
   const refresh = useCallback(() => {
@@ -94,6 +96,7 @@ export const MobileDevices: React.FC<{ onOpen: (sessionId: string, title: string
   };
 
   const digits = code.replace(/\D/g, '');
+  const addressValid = !address.trim() || isDirectAddress(address);
   const connect = () => {
     // Saved like on the computer: it is a normal remote desktop session.
     const config: SessionConfig = {
@@ -102,6 +105,7 @@ export const MobileDevices: React.FC<{ onOpen: (sessionId: string, title: string
       session_type: 'remotedesktop',
       auth_method: 'password',
       host: digits,
+      direct_address: address.trim() || undefined,
       password: password || undefined,
       created_at: new Date().toISOString().slice(0, 10),
     };
@@ -220,13 +224,23 @@ export const MobileDevices: React.FC<{ onOpen: (sessionId: string, title: string
           value={password}
           onChange={(e) => setPassword(e.target.value)}
         />
+        <input
+          className="mob-input"
+          autoComplete="off"
+          autoCapitalize="none"
+          placeholder={t('remote_address')}
+          aria-label={t('remote_address')}
+          value={address}
+          onChange={(e) => setAddress(e.target.value)}
+        />
+        {!addressValid && <span className="mob-error">{t('remote_address_invalid')}</span>}
         {code !== '' && digits.length !== 12 && (
           <span className="mob-error">{t('remote_code_invalid')}</span>
         )}
         <button
           type="submit"
           className="mob-btn mob-primary"
-          disabled={digits.length !== 12 || password === ''}
+          disabled={digits.length !== 12 || password === '' || !addressValid}
         >
           {t('remote_reconnect')}
         </button>

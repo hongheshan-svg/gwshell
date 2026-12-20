@@ -5,6 +5,7 @@ import { useAppStore } from '../../stores/appStore';
 import { useEscapeClose } from '../../lib/useEscapeClose';
 import { GroupSelectField } from './GroupSelectField';
 import { isMemberHost } from '../../lib/remoteDesktop/devices';
+import { isDirectAddress } from '../../lib/remoteDesktop/prefs';
 import type { SessionConfig } from '../../types';
 
 /** Create or edit a remote desktop asset: device code plus access password. */
@@ -18,6 +19,7 @@ export const RemoteDesktopModal: React.FC = () => {
   const [name, setName] = useState(editing?.name ?? '');
   const [group, setGroup] = useState(editing?.group ?? '');
   const [code, setCode] = useState(editing?.host ?? '');
+  const [address, setAddress] = useState(editing?.direct_address ?? '');
   const [password, setPassword] = useState('');
   const [remark, setRemark] = useState(editing?.remark ?? '');
   const [touched, setTouched] = useState(false);
@@ -26,6 +28,7 @@ export const RemoteDesktopModal: React.FC = () => {
   // A device of My devices has no code or password: the list names it.
   const member = isMemberHost(editing?.host);
   const codeValid = member || /^\d{12}$/.test(digits);
+  const addressValid = !address.trim() || isDirectAddress(address);
 
   const close = () => {
     setShow(false);
@@ -35,7 +38,7 @@ export const RemoteDesktopModal: React.FC = () => {
 
   const save = (connect: boolean) => {
     setTouched(true);
-    if (!codeValid) return;
+    if (!codeValid || !addressValid) return;
     const config: SessionConfig = {
       ...editing,
       id: editing?.id ?? crypto.randomUUID(),
@@ -43,6 +46,7 @@ export const RemoteDesktopModal: React.FC = () => {
       session_type: 'remotedesktop',
       auth_method: 'password',
       host: member ? editing?.host : digits,
+      direct_address: address.trim() || undefined,
       // Blank keeps the saved password when editing.
       password: password || undefined,
       group: group.trim() || undefined,
@@ -68,6 +72,7 @@ export const RemoteDesktopModal: React.FC = () => {
   };
 
   const codeError = touched && !codeValid;
+  const addressError = touched && !addressValid;
   return (
     <div
       className="modal-overlay"
@@ -116,6 +121,18 @@ export const RemoteDesktopModal: React.FC = () => {
           <div className="ssh-form-group">
             <label>{t('ssh_name')}</label>
             <input type="text" value={name} onChange={(e) => setName(e.target.value)} />
+          </div>
+          <div className="ssh-form-group">
+            <label className={addressError ? 'label-error' : ''}>{t('remote_address')}</label>
+            <input
+              type="text"
+              value={address}
+              placeholder={t('remote_address_hint')}
+              className={addressError ? 'input-error' : ''}
+              onChange={(e) => setAddress(e.target.value)}
+            />
+            {addressError && <span className="field-error">{t('remote_address_invalid')}</span>}
+            <div className="settings-desc">{t('remote_address_desc')}</div>
           </div>
           <GroupSelectField value={group} onChange={setGroup} />
           <div className="ssh-form-group">

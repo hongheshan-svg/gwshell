@@ -25,6 +25,9 @@ pub struct Setup {
     pub keep_awake: bool,
     #[serde(default)]
     pub lock_at_end: bool,
+    /// Missing from older versions, which did not have it.
+    #[serde(default)]
+    pub nearby: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -66,9 +69,11 @@ mod service {
     use super::{ServiceState, Setup};
     use crate::remote::host::{windows_sas, UNATTENDED};
     use crate::remote::manager::RemoteManager;
+    use crate::remote::nearby;
     use std::ffi::{OsStr, OsString};
     use std::io::Write;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::sync::{mpsc, Arc};
@@ -91,6 +96,7 @@ mod service {
     use windows::Win32::Storage::FileSystem::CreateDirectoryW;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
         TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION,
@@ -336,6 +342,39 @@ mod service {
         }
     }
 
+    /// Let questions and connections for this one program in, or no longer.
+    /// Windows asks the user about the app itself, but never about a service.
+    /// Without this the service is still found through the lookup server.
+    fn open_firewall(program: Option<&Path>) {
+        const RULE: &str = "name=GWShell Remote";
+        let Some(netsh) = system_dir().map(|dir| dir.join("netsh.exe")) else {
+            return;
+        };
+        let run = |arguments: &[&str]| {
+            let _ = std::process::Command::new(&netsh)
+                .args(["advfirewall", "firewall"])
+                .args(arguments)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .output();
+        };
+        run(&["delete", "rule", RULE]);
+        if let Some(program) = program {
+            let program = format!("program={}", program.display());
+            let ports = format!("localport={},{}", nearby::PORT, nearby::QUIC_PORT);
+            let rest = ["dir=in", "action=allow", "protocol=UDP"];
+            run(&[&["add", "rule", RULE, &program, &ports], &rest[..]].concat());
+        }
+    }
+
+    /// Asked from Windows, as this runs as administrator.
+    fn system_dir() -> Option<PathBuf> {
+        let mut buffer = [0u16; 260];
+        // SAFETY: the buffer is valid for its whole length.
+        let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+        let path = buffer.get(..length).filter(|p| !p.is_empty())?;
+        Some(PathBuf::from(OsString::from_wide(path)))
+    }
+
     pub(super) fn install(source: &Path, setup: &Setup) -> Result<(), String> {
         let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
         let manager = ServiceManager::local_computer(None::<&str>, access).map_err(text)?;
@@ -346,6 +385,8 @@ mod service {
         patiently(|| std::fs::copy(source, &program))?;
         write_sealed("setup", &serde_json::to_vec(setup).map_err(text)?)?;
         std::fs::write(home.join("version"), env!("CARGO_PKG_VERSION")).map_err(text)?;
+
+        open_firewall(setup.nearby.then_some(&program));
 
         let info = ServiceInfo {
             name: NAME.into(),
@@ -392,6 +433,7 @@ mod service {
         if let Some(service) = stop(&manager)? {
             service.delete().map_err(text)?;
         }
+        open_firewall(None);
         let home = home()?;
         if home.is_dir() {
             patiently(|| std::fs::remove_dir_all(&home))?;

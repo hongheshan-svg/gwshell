@@ -54,6 +54,8 @@ pub struct SessionConfig {
     /// Manual override for command-completion table selection on SSH sessions:
     /// "auto" (or None) probes the remote, else "linux" | "cmd" | "powershell".
     pub remote_shell: Option<String>,
+    /// Remote desktop: an address to reach the computer at without a server.
+    pub direct_address: Option<String>,
     // Docker-specific
     pub docker_protocol: Option<String>,
     pub docker_unix_path: Option<String>,
@@ -142,6 +144,7 @@ impl Default for SessionConfig {
             compression: None,
             agent_forward: None,
             remote_shell: None,
+            direct_address: None,
             docker_protocol: None,
             docker_unix_path: None,
             docker_connect_method: None,
