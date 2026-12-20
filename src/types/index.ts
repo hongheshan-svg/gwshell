@@ -65,6 +65,8 @@ export interface SessionConfig {
   init_command?: string;
   // Environment variables (key=value lines)
   env_vars?: string;
+  /** Remote desktop: an address to reach the computer at without a server. */
+  direct_address?: string;
   // Internal: temporary sessions created by split-screen cloning (not persisted)
   _temporary?: boolean;
 }

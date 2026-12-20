@@ -19,6 +19,7 @@ pub mod log;
 pub mod manager;
 pub mod member_sessions;
 pub mod mic;
+pub mod nearby;
 pub mod notes;
 mod pace;
 pub mod presence;

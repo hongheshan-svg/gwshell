@@ -24,16 +24,18 @@ use super::timer::Timer;
 use super::tunnel;
 use super::unattended::{self, ServiceState, Setup};
 use super::visitors::{is_temporary, Visitors};
-use super::{host, rendezvous, wake_helper};
+use super::{host, nearby, rendezvous, wake_helper};
 use crate::crypto::{decrypt_secret, encrypt_secret};
 use crate::database::Database;
 use crate::session::SessionType;
 use crate::state::AppState;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{BindOpts, Connection};
 use iroh::{Endpoint, SecretKey};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -91,6 +93,10 @@ struct HostConfig {
     /// on purpose, so it is on from the start.
     #[serde(default = "yes")]
     devices: bool,
+    /// Answer who asks for this computer without a server. It answers only
+    /// those who know the device code, so it is on from the start.
+    #[serde(default = "yes")]
+    nearby: bool,
 }
 
 fn yes() -> bool {
@@ -114,6 +120,7 @@ pub struct HostOptions {
     pub idle_minutes: u32,
     pub lock_at_end: bool,
     pub wake_helper: bool,
+    pub nearby: bool,
 }
 
 /// Who is connected to this computer.
@@ -192,6 +199,7 @@ impl HostConfig {
             servers,
             keep_awake: self.keep_awake,
             lock_at_end: self.lock_at_end,
+            nearby: self.nearby,
         }
     }
 
@@ -211,6 +219,7 @@ impl HostConfig {
             idle_minutes: self.idle_minutes,
             lock_at_end: self.lock_at_end,
             wake_helper: self.wake_helper,
+            nearby: self.nearby,
         }
     }
 }
@@ -257,6 +266,30 @@ pub struct Connecting {
     pub take_over: bool,
     #[serde(default)]
     pub watch: bool,
+    /// Rather fail than send pictures through a relay.
+    #[serde(default)]
+    pub direct_only: bool,
+}
+
+/// How long a direct way may take to be found.
+const DIRECT_WITHIN: Duration = Duration::from_secs(10);
+
+impl Connecting {
+    pub(super) fn wish(self) -> Wish {
+        Wish {
+            take_over: self.take_over,
+            watch: self.watch,
+        }
+    }
+
+    /// The relay may help to find the direct way, but nothing more.
+    pub(super) async fn check(self, connection: &Connection) -> Result<(), String> {
+        if self.direct_only && !link::goes_direct(connection, DIRECT_WITHIN).await {
+            connection.close(0u32.into(), b"no direct path");
+            return Err("no_direct_path".into());
+        }
+        Ok(())
+    }
 }
 
 /// Told when somebody comes and goes.
@@ -395,6 +428,7 @@ fn load_config(db: &Database) -> Result<HostConfig, String> {
             sync_clipboard: true,
             wake_helper: true,
             devices: true,
+            nearby: true,
             ..Default::default()
         });
     config.password = decrypt_secret(&config.password);
@@ -541,6 +575,76 @@ async fn receive_audio(connection: Connection, forward: Arc<impl Fn(Vec<u8>) -> 
     }
 }
 
+/// On the port a router can be told to pass on, or any other if it is taken.
+async fn bind(servers: &Servers, identity: SecretKey) -> Result<Endpoint, String> {
+    let builder = || Ok::<_, String>(servers.endpoint()?.secret_key(identity.clone()));
+    let (v4, v6) = (
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, nearby::QUIC_PORT)),
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, nearby::QUIC_PORT)),
+    );
+    let known = builder()?
+        .bind_addr(v4)
+        .map_err(|e| e.to_string())?
+        .bind_addr_with_opts(v6, BindOpts::default().set_is_required(false))
+        .map_err(|e| e.to_string())?;
+    let any = builder()?;
+    let binding = async {
+        match known.bind().await {
+            Ok(endpoint) => Ok(endpoint),
+            Err(_) => any.bind().await,
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), binding)
+        .await
+        .map_err(|_| "starting the remote network timed out".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// Two ways at once: the first that works counts. If none does, the error of
+/// the second is the one worth showing.
+pub(super) async fn either<T>(
+    near: impl Future<Output = Result<T, String>>,
+    far: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::pin!(near, far);
+    tokio::select! {
+        result = &mut near => match result {
+            Ok(value) => Ok(value),
+            Err(_) => far.await,
+        },
+        result = &mut far => match result {
+            Ok(value) => Ok(value),
+            Err(error) => near.await.map_err(|_| error),
+        },
+    }
+}
+
+/// Reach a host by its code: without a server if it is near or at the typed
+/// address, and through the lookup server at the same time.
+async fn reach(
+    endpoint: &Endpoint,
+    servers: &Servers,
+    code: &str,
+    typed: Option<&(String, u16)>,
+) -> Result<Connection, String> {
+    let key = rendezvous::key_for(code).await?.public();
+    let typed = match typed {
+        Some(address) => nearby::look_up(address).await,
+        None => Vec::new(),
+    };
+    let near = async {
+        let host = nearby::find(key, typed.clone()).await.ok_or("not near")?;
+        link::dial(endpoint, host).await.map_err(describe)
+    };
+    let far = async {
+        let host = rendezvous::resolve_key(servers, key).await?;
+        link::dial(endpoint, nearby::expected(host, &typed))
+            .await
+            .map_err(describe)
+    };
+    either(near, far).await
+}
+
 impl RemoteManager {
     async fn endpoint(&self, state: &Arc<AppState>) -> Result<(Endpoint, Servers), String> {
         let mut slot = self.endpoint.lock().await;
@@ -550,13 +654,7 @@ impl RemoteManager {
         let (identity, servers) =
             blocking(state, |db| Ok((load_identity(db)?, load_servers(db)?))).await?;
         // No ALPNs yet: a machine that only controls others accepts nothing.
-        let endpoint = tokio::time::timeout(
-            Duration::from_secs(15),
-            servers.endpoint()?.secret_key(identity).bind(),
-        )
-        .await
-        .map_err(|_| "starting the remote network timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+        let endpoint = bind(&servers, identity).await?;
         let open = (endpoint, servers);
         *slot = Some(open.clone());
         Ok(open)
@@ -737,6 +835,7 @@ impl RemoteManager {
             config.idle_minutes = options.idle_minutes;
             config.lock_at_end = options.lock_at_end;
             config.wake_helper = options.wake_helper;
+            config.nearby = options.nearby;
             // The service has no window to show or ask anything in.
             config.temporary = options.temporary && !options.unattended;
             config.temporary_only = options.temporary_only && config.temporary;
@@ -959,8 +1058,7 @@ impl RemoteManager {
         log: fn(&str),
         mark_controlled: fn(bool),
     ) -> Result<(), String> {
-        let builder = setup.servers.endpoint()?.secret_key(identity);
-        let endpoint = builder.bind().await.map_err(|e| e.to_string())?;
+        let endpoint = bind(&setup.servers, identity).await?;
         let config = HostConfig {
             enabled: true,
             code: setup.code,
@@ -983,6 +1081,7 @@ impl RemoteManager {
             wake_helper: false,
             // It cannot know the list: it asks for the password.
             devices: false,
+            nearby: setup.nearby,
         };
         let manager = Arc::downgrade(self);
         let notify = Arc::new(move || {
@@ -1039,6 +1138,16 @@ impl RemoteManager {
                 }
             })
         };
+        let answering = config.nearby.then(|| {
+            let (endpoint, code) = (endpoint.clone(), config.code.clone());
+            tokio::spawn(async move {
+                let Ok(key) = rendezvous::key_for(&code).await else {
+                    return;
+                };
+                let keys = [key, endpoint.secret_key().clone()];
+                nearby::serve(&endpoint, &keys, nearby::PORT).await;
+            })
+        });
         let acceptor = {
             let (manager, notify) = (self.clone(), notify.clone());
             tokio::spawn(async move {
@@ -1153,6 +1262,7 @@ impl RemoteManager {
         };
         let mut runtime = self.host.lock();
         runtime.tasks.extend([announcer, acceptor, planner]);
+        runtime.tasks.extend(answering);
         runtime._awake = keep_awake.then(|| Awake::start(false)).flatten();
         Ok(())
     }
@@ -1442,6 +1552,7 @@ impl RemoteManager {
         state: &Arc<AppState>,
         id: String,
         code: &str,
+        address: Option<String>,
         password: &str,
         how: Connecting,
         on_control: impl Fn(Control) + Send + Sync + 'static,
@@ -1454,23 +1565,31 @@ impl RemoteManager {
             None => rendezvous::normalize_code(code)?,
         };
         let member = member.map(str::to_string);
+        let typed = address
+            .filter(|a| !a.trim().is_empty() && !how.relay_only)
+            .map(|a| nearby::parse_address(&a))
+            .transpose()?;
         let (mut endpoint, servers) = self.endpoint(state).await?;
         if how.relay_only {
             endpoint = self.relay_endpoint(state, &servers).await?;
         }
         let name = device_name();
-        let wish = Wish {
-            take_over: how.take_over,
-            watch: how.watch,
-        };
+        let wish = how.wish();
         let link = match member {
-            Some(member) => self.connect_member(&endpoint, &member, &name, wish).await?,
+            Some(member) => {
+                self.connect_member(&endpoint, &member, typed.as_ref(), &name, how)
+                    .await?
+            }
             None => {
                 let connection = link::keep_trying(|| async {
-                    let host = rendezvous::resolve(&servers, &code).await?;
-                    link::dial(&endpoint, host.into()).await.map_err(describe)
+                    if how.relay_only {
+                        let host = rendezvous::resolve(&servers, &code).await?;
+                        return link::dial(&endpoint, host.into()).await.map_err(describe);
+                    }
+                    reach(&endpoint, &servers, &code, typed.as_ref()).await
                 })
                 .await?;
+                how.check(&connection).await?;
                 link::introduce(&endpoint, connection, password, &name, wish)
                     .await
                     .map_err(describe)?
@@ -1597,6 +1716,17 @@ impl RemoteManager {
         });
         let on_frame = Arc::new(on_frame);
         tokio::spawn(receive_audio(connection.clone(), on_frame.clone()));
+        let detoured = Arc::new(AtomicBool::new(false));
+        if how.direct_only {
+            let (connection, detoured) = (connection.clone(), detoured.clone());
+            tokio::spawn(async move {
+                link::falls_back(&connection).await;
+                if connection.close_reason().is_none() {
+                    detoured.store(true, Ordering::Release);
+                    connection.close(0u32.into(), b"no direct path");
+                }
+            });
+        }
         let frames = connection.clone();
         let manager = self.clone();
         tokio::spawn(async move {
@@ -1634,7 +1764,8 @@ impl RemoteManager {
                     let _ = requests.send(Control::StopVideo { view });
                 }
             }
-            let ending = if link::is_broken(&frames) {
+            // A new attempt finds the direct way again, or says there is none.
+            let ending = if link::is_broken(&frames) || detoured.load(Ordering::Acquire) {
                 Ending::Lost
             } else if link::is_closed_for(&frames, link::TAKEN_OVER) {
                 Ending::TakenOver
@@ -2390,6 +2521,103 @@ mod tests {
         let config = load_config(&db).unwrap();
         let stored = db.load_app_setting_key(HOST_KEY).unwrap().unwrap();
         assert!(!stored.contains(&config.password));
+    }
+
+    async fn meet_by_code(code: &str, typed: Option<&(String, u16)>) -> Result<Connection, String> {
+        let servers = Servers::default();
+        let mut key = [0; 32];
+        getrandom::getrandom(&mut key).unwrap();
+        let controller = bind(&servers, SecretKey::from_bytes(&key)).await?;
+        let started = Instant::now();
+        let connection = reach(&controller, &servers, code, typed).await?;
+        println!("reached after {:?}", started.elapsed());
+        Ok(connection)
+    }
+
+    /// Two computers in a network without internet. On the one:
+    /// `NEARBY=host`, on the other `NEARBY=controller`, or the host's address.
+    #[tokio::test]
+    #[ignore = "needs two computers in one network"]
+    async fn found_in_the_local_network() {
+        const CODE: &str = "314159265358";
+        let role = std::env::var("NEARBY").unwrap();
+        if role == "host" {
+            let servers = Servers::default();
+            let host = bind(&servers, SecretKey::from_bytes(&[4; 32])).await;
+            let host = host.unwrap();
+            host.set_alpns(vec![ALPN.to_vec()]);
+            println!("bound to {:?}", host.bound_sockets());
+            let keys = [rendezvous::key_for(CODE).await.unwrap()];
+            let accept = async {
+                while let Some(incoming) = host.accept().await {
+                    if let Ok(connection) = incoming.await {
+                        tokio::spawn(async move { connection.closed().await });
+                    }
+                }
+            };
+            let serving = nearby::serve(&host, &keys, nearby::PORT);
+            let _ = tokio::time::timeout(Duration::from_secs(40), async {
+                tokio::join!(serving, accept)
+            })
+            .await;
+            return;
+        }
+        let typed = (role != "controller").then(|| nearby::parse_address(&role).unwrap());
+        let connection = meet_by_code(CODE, typed.as_ref()).await.unwrap();
+        let direct_only = Connecting {
+            direct_only: true,
+            ..Default::default()
+        };
+        direct_only.check(&connection).await.unwrap();
+        assert!(meet_by_code("271828182845", None).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs internet access"]
+    async fn found_through_the_lookup_server_if_nobody_near_answers() {
+        let servers = Servers::default();
+        let host = servers.endpoint().unwrap().alpns(vec![ALPN.to_vec()]);
+        let host = host.bind().await.unwrap();
+        let online = tokio::time::timeout(Duration::from_secs(20), host.online());
+        online.await.unwrap();
+        let code = rendezvous::new_code().unwrap();
+        rendezvous::publish(&servers, host.id(), &code)
+            .await
+            .unwrap();
+        // Nobody listens there any more.
+        let stale = nearby::parse_address("127.0.0.1:9").unwrap();
+        let (reached, _accepted) = tokio::join!(meet_by_code(&code, Some(&stale)), async {
+            host.accept().await.unwrap().await
+        });
+        assert_eq!(reached.unwrap().remote_id(), host.id());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs internet access"]
+    async fn a_relayed_connection_is_refused_if_only_direct_will_do() {
+        let servers = Servers::default();
+        let builder = || servers.endpoint().unwrap().clear_ip_transports();
+        let host = builder().alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let online = tokio::time::timeout(Duration::from_secs(20), host.online());
+        online.await.unwrap();
+        let controller = builder().bind().await.unwrap();
+        let (dialled, _accepted) = tokio::join!(link::dial(&controller, host.addr()), async {
+            host.accept().await.unwrap().await.unwrap()
+        });
+        let connection = dialled.unwrap();
+        Connecting::default().check(&connection).await.unwrap();
+        // This is what ends a session that loses its direct way.
+        let falls = tokio::time::timeout(Duration::from_secs(5), link::falls_back(&connection));
+        falls.await.unwrap();
+        let direct_only = Connecting {
+            direct_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_only.check(&connection).await,
+            Err("no_direct_path".into())
+        );
+        assert!(connection.close_reason().is_some());
     }
 }
 

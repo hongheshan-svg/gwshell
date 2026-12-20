@@ -166,8 +166,14 @@ export const RemoteMenu: React.FC<{
       {row(
         t('remote_relay_only'),
         prefs.relayOnly,
-        (on) => session.setPrefs({ relayOnly: on }),
+        (on) => session.setPrefs(on ? { relayOnly: on, directOnly: false } : { relayOnly: on }),
         t('remote_relay_only_desc'),
+      )}
+      {row(
+        t('remote_direct_only'),
+        prefs.directOnly,
+        (on) => session.setPrefs(on ? { directOnly: on, relayOnly: false } : { directOnly: on }),
+        t('remote_direct_only_desc'),
       )}
       {row(
         t('remote_h264_only'),

@@ -19,6 +19,8 @@ const ERROR_KEYS: Record<string, TranslationKeys> = {
   host_unverified: 'remote_err_host_unverified',
   not_member: 'remote_err_not_member',
   member_unknown: 'remote_err_member_unknown',
+  no_direct_path: 'remote_err_no_direct_path',
+  bad_direct_address: 'remote_address_invalid',
   password_required: 'remote_err_password_required',
   clipboard_files_too_large: 'remote_err_clipboard_files',
   no_gamepad_driver: 'remote_err_gamepad_driver',

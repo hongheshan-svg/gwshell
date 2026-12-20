@@ -429,6 +429,23 @@ pub fn is_broken(connection: &Connection) -> bool {
     )
 }
 
+/// Wait until traffic goes directly, for at most `limit`.
+pub async fn goes_direct(connection: &Connection, limit: Duration) -> bool {
+    let mut paths = connection.paths_stream();
+    let direct = paths.wait_any(|path| path.is_selected() && path.is_ip());
+    timeout(limit, direct)
+        .await
+        .is_ok_and(|path| path.is_some())
+}
+
+/// Wait until traffic takes a relay server, or the connection ends.
+pub async fn falls_back(connection: &Connection) {
+    let mut paths = connection.paths_stream();
+    paths
+        .wait_any(|path| path.is_selected() && path.is_relay())
+        .await;
+}
+
 /// Whether traffic currently takes a relay server instead of going directly.
 pub fn is_relayed(connection: &Connection) -> bool {
     connection

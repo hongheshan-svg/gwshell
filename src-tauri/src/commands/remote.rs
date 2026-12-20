@@ -190,6 +190,7 @@ pub async fn remote_connect(
             state.inner(),
             tab_id,
             &code,
+            session.direct_address,
             &password,
             how,
             move |message| {

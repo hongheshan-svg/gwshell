@@ -14,6 +14,8 @@ export interface VideoPrefs {
   lockAtEnd: boolean;
   /** Never connect directly, for networks where the relay is the better way. */
   relayOnly: boolean;
+  /** Rather fail than send the picture through a relay. */
+  directOnly: boolean;
   /** Factor for the locked pointer. */
   mouseSpeed: number;
   /** The toolbar slides away until the pointer reaches the top edge. */
@@ -44,6 +46,7 @@ export const DEFAULT_PREFS: VideoPrefs = {
   actualSize: false,
   lockAtEnd: false,
   relayOnly: false,
+  directOnly: false,
   mouseSpeed: 1,
   hideToolbar: false,
   showNetwork: false,
@@ -99,6 +102,8 @@ export function parsePrefs(json: string | null): VideoPrefs {
     actualSize: actualSize === true,
     lockAtEnd: lockAtEnd === true,
     relayOnly: saved.relayOnly === true,
+    // One excludes the other.
+    directOnly: saved.directOnly === true && saved.relayOnly !== true,
     mouseSpeed:
       typeof mouseSpeed === 'number' && mouseSpeed >= 0.25 && mouseSpeed <= 4
         ? mouseSpeed
@@ -147,6 +152,18 @@ export function chooseSize(
   return best;
 }
 
+/** A name or IP address, and maybe a port, as `nearby::parse_address` reads it. */
+export function isDirectAddress(input: string): boolean {
+  const address = input.trim();
+  const port = /^(?:\[[0-9a-f:.]+\]|[^:[\]]+):(\d+)$/i.exec(address)?.[1];
+  if (port !== undefined && !(Number(port) > 0 && Number(port) < 65535)) return false;
+  return (
+    /^[\p{L}\p{N}._-]+(:\d+)?$/u.test(address) ||
+    /^\[[0-9a-f]*:[0-9a-f:.]+\](:\d+)?$/i.test(address) ||
+    /^[0-9a-f]*:[0-9a-f]*:[0-9a-f:.]*$/i.test(address)
+  );
+}
+
 /** Trying again cannot help with these. */
 const FINAL_ERRORS = new Set([
   'wrong_password',
@@ -159,6 +176,8 @@ const FINAL_ERRORS = new Set([
   'host_unverified',
   'not_member',
   'member_unknown',
+  'no_direct_path',
+  'bad_direct_address',
   'no_decoder',
   'session not found',
 ]);

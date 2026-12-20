@@ -270,6 +270,29 @@ const { nextZoom } = loadTs('src/lib/remoteDesktop/prefs.ts');
 assert.deepEqual([nextZoom(1, -1), nextZoom(1, 1), nextZoom(4, 1)], [1, 1.25, 4]);
 assert.equal(parsePrefs('{"mouseSpeed":99}').mouseSpeed, 1);
 assert.equal(parsePrefs('{"mouseSpeed":2,"relayOnly":true}').relayOnly, true);
+const both = parsePrefs('{"directOnly":true,"relayOnly":true}');
+assert.deepEqual([both.directOnly, both.relayOnly], [false, true], 'one excludes the other');
+assert.equal(parsePrefs('{"directOnly":true}').directOnly, true);
+assert.equal(parsePrefs(null).directOnly, false);
+assert.equal(retryDelay(0, 'no_direct_path', false), null);
+
+// The same cases as in nearby.rs.
+const { isDirectAddress } = loadTs('src/lib/remoteDesktop/prefs.ts');
+for (const good of [
+  ' 203.0.113.5 ',
+  '203.0.113.5:9000',
+  'my-pc.tail1234.ts.net',
+  'home.example.com:9000',
+  '2001:db8::5',
+  '::1',
+  '[2001:db8::5]',
+  '[2001:db8::5]:9000',
+]) {
+  assert.equal(isDirectAddress(good), true, good);
+}
+for (const bad of ['', 'https://a.example', 'a b', 'a:0', 'a:65535', 'a:x', '[a]:1', '[::1]x']) {
+  assert.equal(isDirectAddress(bad), false, bad);
+}
 console.log('remote shortcut tests passed');
 
 const { Lasting, smallerEdge } = loadTs('src/lib/remoteDesktop/prefs.ts');
