@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
-import { FolderUp, MonitorUp, Upload, X } from 'lucide-react';
+import { FolderUp, Mic, MonitorUp, Upload, X } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
 import { useFileDrop } from '../../lib/remoteDesktop/drop';
 import '../../styles/remote.css';
@@ -18,6 +18,8 @@ interface Visitor {
   files: boolean;
   /** Lock the app while they are here. */
   lock: boolean;
+  /** Their microphone is on and played here. */
+  mic: boolean;
 }
 
 /** Shown while somebody controls this computer: send them files, or stop it. */
@@ -26,6 +28,7 @@ export function RemoteVisitor() {
   const [name, setName] = useState<string | null>(null);
   const [watchers, setWatchers] = useState<string[]>([]);
   const [files, setFiles] = useState(false);
+  const [mic, setMic] = useState(false);
   const locked = useAppStore((s) => s.vaultLocked);
   const setLocked = useAppStore((s) => s.setVaultLocked);
   const [said, setSaid] = useState<string | null>(null);
@@ -42,6 +45,7 @@ export function RemoteVisitor() {
       setName(known);
       setWatchers(next?.watchers ?? []);
       setFiles(next?.files === true);
+      setMic(next?.mic === true);
       if (arrived) setSaid(null);
       // Once, so the user can unlock it for a visitor they trust.
       if (arrived && next.lock && (await invoke<boolean>('vault_is_enabled'))) setLocked(true);
@@ -87,6 +91,12 @@ export function RemoteVisitor() {
     <div className="remote-visitor" role="status">
       <MonitorUp size={14} />
       <span title={watchers.join('\n')}>{said ?? who}</span>
+      {mic && (
+        <span className="remote-visitor-mic" title={t('remote_visitor_mic_title')}>
+          <Mic size={14} />
+          {t('remote_visitor_mic')}
+        </span>
+      )}
       {canSend && (
         <>
           <button type="button" title={t('remote_visitor_files')} onClick={() => void pick(false)}>

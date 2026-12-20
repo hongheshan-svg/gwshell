@@ -8,6 +8,8 @@ import {
   Gamepad2,
   Lock,
   Maximize2,
+  Mic,
+  MicOff,
   Minimize2,
   Network,
   PictureInPicture2,
@@ -59,12 +61,16 @@ const ERROR_KEYS: Record<string, TranslationKeys> = {
   device_not_found: 'remote_err_not_found',
   lookup_timeout: 'remote_err_lookup',
   host_unverified: 'remote_err_host_unverified',
+  not_member: 'remote_err_not_member',
+  member_unknown: 'remote_err_member_unknown',
   password_required: 'remote_err_password_required',
   clipboard_files_too_large: 'remote_err_clipboard_files',
   no_gamepad_driver: 'remote_err_gamepad_driver',
   no_gamepad_permission: 'remote_err_gamepad_permission',
   no_gamepad_support: 'remote_err_gamepad_support',
   password_not_saved: 'remote_err_password_not_saved',
+  being_controlled: 'remote_err_presence_controlled',
+  presence_failed: 'remote_err_presence',
   needs_unattended: 'remote_locked_stuck',
   sas_unattended: 'remote_err_sas_unattended',
   sas_forbidden: 'remote_err_sas_forbidden',
@@ -74,9 +80,21 @@ const ERROR_KEYS: Record<string, TranslationKeys> = {
   apps_locked: 'remote_err_apps_locked',
   app_unknown: 'remote_err_app_unknown',
   no_privacy_screen: 'remote_err_privacy',
+  wayland_declined: 'remote_err_wayland_declined',
+  wayland_timeout: 'remote_err_wayland_timeout',
+  wayland_failed: 'remote_err_wayland_failed',
+  wayland_pipewire: 'remote_err_wayland_failed',
+  wayland_format: 'remote_err_wayland_failed',
+  wayland_dmabuf: 'remote_err_wayland_failed',
+  wayland_closed: 'remote_err_wayland_closed',
+  wayland_no_portal: 'remote_err_wayland_portal',
+  wayland_no_pipewire: 'remote_err_wayland_pipewire',
+  wayland_no_input: 'remote_err_wayland_input',
   no_decoder: 'remote_err_no_decoder',
   slow_decoder: 'remote_slow_decoder',
   weak_network: 'remote_weak_network',
+  mic_denied: 'remote_mic_denied',
+  mic_failed: 'remote_mic_failed',
 };
 const WAITING: Partial<Record<RemoteState['status'], TranslationKeys>> = {
   asking: 'remote_asking',
@@ -110,6 +128,7 @@ export const RemoteDesktopView: React.FC<{
 }> = ({ tab, isActive, visible = isActive }) => {
   const { t } = useTranslation();
   const updateTabConnected = useAppStore((s) => s.updateTabConnected);
+  const vaultLocked = useAppStore((s) => s.vaultLocked);
   const session = remoteSession(tab.id, tab.sessionId, (connected) =>
     // Deferred: the first call can happen while this component renders.
     queueMicrotask(() => updateTabConnected(tab.id, connected)),
@@ -142,8 +161,15 @@ export const RemoteDesktopView: React.FC<{
     setPanel('files');
   });
 
+  // Locking GWShell takes the microphone away.
+  useEffect(() => {
+    if (vaultLocked && state.micOn) void session.setMic(false);
+  }, [vaultLocked, state.micOn, session]);
+
   // Back from a broken connection, keys still belong to an open terminal.
   const inTerminal = panel === 'terminal';
+  useEffect(() => session.setActive(isActive), [session, isActive]);
+
   useEffect(() => {
     if (isActive && state.status === 'connected' && !inTerminal) stageRef.current?.focus();
   }, [isActive, state.status, inTerminal]);
@@ -248,6 +274,9 @@ export const RemoteDesktopView: React.FC<{
 
   const errorText = (code: string) => {
     if (ERROR_KEYS[code]) return t(ERROR_KEYS[code]);
+    // Some carry a reason after a colon, which only the log needs.
+    const wayland = code.startsWith('wayland_') ? ERROR_KEYS[code.split(':')[0]] : undefined;
+    if (wayland) return t(wayland);
     if (code.startsWith('lookup_failed')) return `${t('remote_err_lookup')} (${code.slice(15)})`;
     if (code.startsWith('power_failed')) return t('remote_err_power', { reason: code.slice(14) });
     if (code.startsWith('resolution_failed')) return t('remote_error_resolution');
@@ -410,6 +439,24 @@ export const RemoteDesktopView: React.FC<{
         >
           {state.sound ? <Volume2 size={14} /> : <VolumeX size={14} />}
         </button>
+        {state.status === 'connected' && !state.watching && state.micName !== '' && (
+          <button
+            type="button"
+            className={state.micOn ? 'remote-mic-on' : undefined}
+            disabled={!state.mic || vaultLocked}
+            onClick={() => void session.setMic(!state.micOn)}
+            aria-pressed={state.micOn}
+            title={
+              !state.mic
+                ? t('remote_mic_missing', { name: state.micName })
+                : state.micOn
+                  ? t('remote_mic_on', { name: state.micName })
+                  : t('remote_mic_off', { name: state.micName })
+            }
+          >
+            {state.micOn ? <Mic size={14} /> : <MicOff size={14} />}
+          </button>
+        )}
         <button
           type="button"
           disabled={!inControl}

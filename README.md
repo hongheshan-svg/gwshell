@@ -20,43 +20,44 @@
 
 ### Implemented ✅
 
-| Category           | Feature                   | Description                                                                                           |
-| ------------------ | ------------------------- | ----------------------------------------------------------------------------------------------------- |
-| **SSH**            | Multi-tab SSH connections | Connect to multiple servers simultaneously in separate tabs                                           |
-| **SSH**            | Password / Key / MFA auth | Support for password, private key, keyboard-interactive (TOTP/2FA) authentication                     |
-| **SSH**            | SSH Agent forwarding      | Use system SSH Agent (OpenSSH / Pageant) for authentication                                           |
-| **SSH**            | Jump Host (-J)            | Proxy connections through a bastion/jump host                                                         |
-| **SSH**            | SOCKS4/5, HTTP proxies    | Route SSH connections through proxy servers                                                           |
-| **SSH**            | Port Forwarding           | Local (-L), remote (-R) and dynamic SOCKS5 (-D) forwarding                                            |
-| **SSH**            | Connection latency (ping) | Real-time TCP latency measurement for all sessions                                                    |
-| **SSH**            | SSH config import         | Import hosts from `~/.ssh/config` as assets                                                           |
-| **SFTP**           | File browser              | Navigate remote file systems with tree-based panel                                                    |
-| **SFTP**           | Upload / Download         | Files and folders (recursive), with transfer progress                                                 |
-| **SFTP**           | Inline text editor        | Edit remote files directly with syntax-aware editor                                                   |
-| **SFTP**           | Permissions (chmod)       | Change file permissions on remote servers                                                             |
-| **SFTP**           | Rename / Delete / Mkdir   | Full file management operations                                                                       |
-| **Terminal**       | Local terminal            | Open local shells (PowerShell, CMD, Bash, Zsh, etc.)                                                  |
-| **Terminal**       | Split screen              | 1×1, 1×2, 2×2, 2×3, 2×4 split layouts                                                                 |
-| **Terminal**       | xterm.js rendering        | GPU-accelerated terminal with web links, selection                                                    |
-| **Terminal**       | Theme sync                | Terminal colors follow app light/dark theme                                                           |
-| **Terminal**       | Command palette & blocks  | Ctrl+K palette, Warp-style command block navigation                                                   |
-| **Terminal**       | Snippet manager           | Save & replay command snippets                                                                        |
-| **Terminal**       | Session logging           | Append terminal output to per-session daily log files                                                 |
-| **Monitoring**     | Server panel              | Live CPU / memory / disk / NIC / process metrics over SSH                                             |
-| **Serial**         | Serial port console       | Connect to COM/ttyUSB devices with baud rate config                                                   |
-| **Docker**         | Docker management         | List containers & exec shells, locally or via SSH                                                     |
-| **Remote desktop** | Control a computer        | See and control another computer running GWShell, with sound, clipboard, files and several displays   |
-| **Remote desktop** | Be controlled             | Off by default, with permanent or one-time passwords; Windows, macOS and Linux with X11 (not Wayland) |
-| **Remote desktop** | Unattended access         | Optional Windows service that also reaches the sign-in screen                                         |
-| **UI**             | Dark / Light theme        | System-aware theme with manual toggle                                                                 |
-| **UI**             | i18n (English, 中文)      | Full bilingual interface                                                                              |
-| **UI**             | Collapsible sidebar       | Drag-free sidebar with icon navigation                                                                |
-| **UI**             | Tab drag & drop           | Reorder terminal tabs by dragging                                                                     |
-| **UI**             | System tray               | Minimize to tray, double-click to restore                                                             |
-| **Security**       | Encrypted secrets & vault | Credentials encrypted at rest, optional master-passphrase lock                                        |
-| **Data**           | SQLite persistence        | All sessions and settings stored locally                                                              |
-| **Data**           | Import / Export           | Backup and restore assets (exports never contain passwords)                                           |
-| **Update**         | Auto-update               | In-app update checker with download & install                                                         |
+| Category           | Feature                   | Description                                                                                                |
+| ------------------ | ------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **SSH**            | Multi-tab SSH connections | Connect to multiple servers simultaneously in separate tabs                                                |
+| **SSH**            | Password / Key / MFA auth | Support for password, private key, keyboard-interactive (TOTP/2FA) authentication                          |
+| **SSH**            | SSH Agent forwarding      | Use system SSH Agent (OpenSSH / Pageant) for authentication                                                |
+| **SSH**            | Jump Host (-J)            | Proxy connections through a bastion/jump host                                                              |
+| **SSH**            | SOCKS4/5, HTTP proxies    | Route SSH connections through proxy servers                                                                |
+| **SSH**            | Port Forwarding           | Local (-L), remote (-R) and dynamic SOCKS5 (-D) forwarding                                                 |
+| **SSH**            | Connection latency (ping) | Real-time TCP latency measurement for all sessions                                                         |
+| **SSH**            | SSH config import         | Import hosts from `~/.ssh/config` as assets                                                                |
+| **SFTP**           | File browser              | Navigate remote file systems with tree-based panel                                                         |
+| **SFTP**           | Upload / Download         | Files and folders (recursive), with transfer progress                                                      |
+| **SFTP**           | Inline text editor        | Edit remote files directly with syntax-aware editor                                                        |
+| **SFTP**           | Permissions (chmod)       | Change file permissions on remote servers                                                                  |
+| **SFTP**           | Rename / Delete / Mkdir   | Full file management operations                                                                            |
+| **Terminal**       | Local terminal            | Open local shells (PowerShell, CMD, Bash, Zsh, etc.)                                                       |
+| **Terminal**       | Split screen              | 1×1, 1×2, 2×2, 2×3, 2×4 split layouts                                                                      |
+| **Terminal**       | xterm.js rendering        | GPU-accelerated terminal with web links, selection                                                         |
+| **Terminal**       | Theme sync                | Terminal colors follow app light/dark theme                                                                |
+| **Terminal**       | Command palette & blocks  | Ctrl+K palette, Warp-style command block navigation                                                        |
+| **Terminal**       | Snippet manager           | Save & replay command snippets                                                                             |
+| **Terminal**       | Session logging           | Append terminal output to per-session daily log files                                                      |
+| **Monitoring**     | Server panel              | Live CPU / memory / disk / NIC / process metrics over SSH                                                  |
+| **Serial**         | Serial port console       | Connect to COM/ttyUSB devices with baud rate config                                                        |
+| **Docker**         | Docker management         | List containers & exec shells, locally or via SSH                                                          |
+| **Remote desktop** | Control a computer        | See and control another computer running GWShell, with sound, clipboard, files and several displays        |
+| **Remote desktop** | Be controlled             | Off by default, with permanent or one-time passwords; Windows, macOS and Linux (X11; Wayland experimental) |
+| **Remote desktop** | My devices                | Pair your own computers once, then they control each other without a password                              |
+| **Remote desktop** | Unattended access         | Optional Windows service that also reaches the sign-in screen                                              |
+| **UI**             | Dark / Light theme        | System-aware theme with manual toggle                                                                      |
+| **UI**             | i18n (English, 中文)      | Full bilingual interface                                                                                   |
+| **UI**             | Collapsible sidebar       | Drag-free sidebar with icon navigation                                                                     |
+| **UI**             | Tab drag & drop           | Reorder terminal tabs by dragging                                                                          |
+| **UI**             | System tray               | Minimize to tray, double-click to restore                                                                  |
+| **Security**       | Encrypted secrets & vault | Credentials encrypted at rest, optional master-passphrase lock                                             |
+| **Data**           | SQLite persistence        | All sessions and settings stored locally                                                                   |
+| **Data**           | Import / Export           | Backup and restore assets (exports never contain passwords)                                                |
+| **Update**         | Auto-update               | In-app update checker with download & install                                                              |
 
 ### Planned 🚧
 

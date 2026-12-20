@@ -7,9 +7,11 @@ export interface RemoteFrame {
   codec: 'h264' | 'hevc';
   /**
    * The colour of the main picture with this `sequence`, not one of its own;
-   * a picture of `width` x 2 `height`.
+   * a picture of `width` x 2 `height`, or, for a `half`, of `width` x `height`.
    */
   colour: boolean;
+  /** Of a colour picture: 0 holds U above V, 1 holds U, 2 holds V. */
+  half: number;
   keyframe: boolean;
   sequence: number;
   captureUs: number;
@@ -27,6 +29,7 @@ export function parseFrame(buffer: ArrayBuffer): RemoteFrame | null {
   return {
     codec: codec === 1 ? 'h264' : 'hevc',
     colour: (first & 0x80) !== 0,
+    half: (view.getUint8(1) >> 4) & 3,
     keyframe: (view.getUint8(1) & 1) !== 0,
     sequence: view.getUint32(2),
     captureUs: Number(view.getBigUint64(6)),

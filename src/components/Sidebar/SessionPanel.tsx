@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
 import { useConfirm } from '../../hooks/useConfirm';
+import { isMemberHost, MEMBER_GROUP } from '../../lib/remoteDesktop/devices';
 import { openNewAssetModal } from '../../lib/newAssetAction';
 import { focusTerminalTab } from '../../lib/terminalLifecycle';
 import { NewAssetMenu } from './NewAssetMenu';
@@ -233,7 +234,9 @@ export const SessionPanel: React.FC = () => {
                     {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                   </span>
                   <GroupFolderIcon expanded={expanded} size={15} />
-                  <span className="session-group-name">{groupName}</span>
+                  <span className="session-group-name">
+                    {groupName === MEMBER_GROUP ? t('remote_devices_title') : groupName}
+                  </span>
                   <button
                     type="button"
                     className="session-group-defaults-btn"
@@ -355,6 +358,8 @@ function getSessionSubtitle(session: SessionConfig): string | null {
   if (session.username && session.host) {
     return `${session.username}@${session.host}`;
   }
+  // A device of "My devices" names a member, nothing to read.
+  if (isMemberHost(session.host)) return null;
   if (session.host) return session.host;
   if (session.session_type === 'serial' && session.serial_port) return session.serial_port;
   if (session.session_type === 'localshell' && session.shell_name) return session.shell_name;

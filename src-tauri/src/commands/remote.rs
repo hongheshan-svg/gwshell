@@ -102,6 +102,27 @@ pub async fn remote_host_renew_code(state: State<'_, Arc<AppState>>) -> Result<(
     Ok(())
 }
 
+/// Whether the monitors may be dimmed during the privacy screen.
+#[tauri::command]
+pub async fn remote_dim_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::remote::dim_setting::DimStatus, String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || crate::remote::dim_setting::status(&state.db))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Whoever controls this computer must not switch it on for themselves.
+#[tauri::command]
+pub async fn remote_dim_set(on: bool, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.remote.check_unguarded().await?;
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || crate::remote::dim_setting::save(&state.db, on))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Ask the OS for whatever the host still lacks.
 #[tauri::command]
 pub async fn remote_host_request_permissions() -> Result<Permissions, String> {
@@ -134,10 +155,15 @@ pub async fn remote_connect(
     }
     let session = session.ok_or("session not found")?;
     let code = session.host.unwrap_or_default();
-    let password = password
-        .or(session.password)
-        .filter(|p| !p.is_empty())
-        .ok_or("password_required")?;
+    // A device of "My devices" needs no password; its host names a member.
+    let password = if code.starts_with(crate::remote::member_sessions::PREFIX) {
+        String::new()
+    } else {
+        password
+            .or(session.password)
+            .filter(|p| !p.is_empty())
+            .ok_or("password_required")?
+    };
     let (events, exit) = (app_handle.clone(), app_handle);
     let event_name = format!("remote-event-{tab_id}");
     let exit_name = format!("remote-exit-{tab_id}");
@@ -170,6 +196,20 @@ pub async fn remote_send(
         state.remote.send(&tab_id, message)?;
     }
     Ok(())
+}
+
+/// A piece of the microphone: raw 16-bit mono samples at 48 kHz.
+#[tauri::command]
+pub async fn remote_mic_send(
+    request: tauri::ipc::Request<'_>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let tab_id = request.headers().get("tab-id");
+    let tab_id = tab_id.and_then(|id| id.to_str().ok()).ok_or("no id")?;
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("expected raw data".into());
+    };
+    state.remote.send_mic(tab_id, data)
 }
 
 #[tauri::command]
@@ -467,6 +507,30 @@ pub async fn remote_unlock(
         .remote
         .unlock(state.inner(), &tab_id, session_id, password, remember)
         .await
+}
+
+#[derive(serde::Serialize)]
+pub struct PresenceInfo {
+    /// What this computer confirms with: `touch_id`, `hello`, or none.
+    kind: Option<&'static str>,
+    enabled: bool,
+}
+
+/// Whether unlocking with a saved password asks for this computer's
+/// fingerprint or login first, and whether it can.
+#[tauri::command]
+pub async fn remote_presence(state: State<'_, Arc<AppState>>) -> Result<PresenceInfo, String> {
+    let (kind, enabled) = state.remote.presence_info(state.inner()).await?;
+    Ok(PresenceInfo { kind, enabled })
+}
+
+/// Switching it off asks for the confirmation too.
+#[tauri::command]
+pub async fn remote_presence_set(
+    enabled: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.remote.set_presence(state.inner(), enabled).await
 }
 
 #[tauri::command]

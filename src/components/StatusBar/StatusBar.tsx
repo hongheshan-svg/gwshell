@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Wifi, Clock, Monitor, Radio, ArrowUpCircle, Download, RotateCcw } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
 import { useUpdaterStore } from '../../stores/updaterStore';
+import { isMemberHost } from '../../lib/remoteDesktop/devices';
 
 export const StatusBar: React.FC = () => {
   // Fine-grained selectors: only subscribe to the slices actually rendered here.
@@ -46,11 +47,12 @@ export const StatusBar: React.FC = () => {
   const sessionTarget = useMemo(() => {
     const sess = activeSession;
     if (!sess) return null;
+    const host = isMemberHost(sess.host) ? null : sess.host;
     const target =
       sess.username && sess.host
         ? `${sess.username}@${sess.host}${sess.port ? `:${sess.port}` : ''}`
         : // eslint-disable-next-line @typescript-eslint/prefer-nullish-coalescing
-          sess.host || sess.serial_port || sess.shell_name || null;
+          host || sess.serial_port || sess.shell_name || null;
     return target;
   }, [activeSession]);
 

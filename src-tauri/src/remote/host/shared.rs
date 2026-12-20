@@ -72,6 +72,12 @@ impl Audience {
                 }
                 return;
             }
+            VideoEvent::ColourHalf(half, frame) => {
+                for seat in seats.iter().filter(|s| s.colour && !s.waiting) {
+                    (seat.sink)(VideoEvent::ColourHalf(half, frame.clone()));
+                }
+                return;
+            }
             VideoEvent::Size(..) | VideoEvent::Behind => return,
         };
         let alone = seats.len() == 1;
@@ -394,6 +400,12 @@ impl Platform for Shared {
     fn start_audio(&self, sink: AudioSink) -> Result<AudioStream, String> {
         self.platform.start_audio(sink)
     }
+    fn mic_support(&self) -> crate::remote::mic::Support {
+        self.platform.mic_support()
+    }
+    fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
+        self.platform.start_mic()
+    }
 }
 
 #[cfg(test)]
@@ -514,6 +526,7 @@ mod tests {
                     VideoEvent::Frame(f) if f.keyframe => "K".into(),
                     VideoEvent::Frame(_) => "d".into(),
                     VideoEvent::Colour(_) => "c".into(),
+                    VideoEvent::ColourHalf(half, _) => format!("h{half}"),
                     VideoEvent::Size(width, _) => format!("[{width}]"),
                     VideoEvent::Behind => "?".into(),
                     VideoEvent::Stopped(_) => "!".into(),

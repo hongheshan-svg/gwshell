@@ -1,9 +1,10 @@
 //! macOS implementation of the host platform.
 
 use super::input::Injector;
-use super::macos_capture::{area, displays, pixel_size, Capture, CaptureEvent};
+use super::macos_capture::{area, displays, pixel_size, screenshots, Capture, CaptureEvent};
 use super::macos_encoder::Encoder;
 use super::resolution::{self, Resizer};
+use super::stills::{Stills, Watch};
 use super::{
     AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, Size, VideoEvent, VideoSink,
     VideoStream,
@@ -24,6 +25,7 @@ struct Pipeline {
     last: Option<CFRetained<CVImageBuffer>>,
     keyframe_due: bool,
     started: Instant,
+    stills: Arc<Stills>,
 }
 
 // SAFETY: CVImageBuffer is reference counted and only read here; the mutex
@@ -37,14 +39,18 @@ impl Pipeline {
         };
         let capture_us = self.started.elapsed().as_micros() as u64;
         self.encoder.encode(&image, capture_us, self.keyframe_due)?;
+        self.stills.encoded();
         self.keyframe_due = false;
         Ok(())
     }
 }
 
 struct MacVideo {
+    /// First, so that nothing looks at the screen while the capture ends.
+    _watch: Option<Watch>,
     _capture: Capture,
     pipeline: Arc<Mutex<Pipeline>>,
+    stills: Arc<Stills>,
     sink: VideoSink,
 }
 
@@ -59,6 +65,7 @@ impl VideoStream for MacVideo {
 
     fn set_bitrate(&mut self, kbps: u32) {
         // A refused change leaves the previous bitrate in place.
+        self.stills.set_bitrate(kbps);
         let _ = self.pipeline.lock().encoder.set_bitrate(kbps);
     }
 }
@@ -230,6 +237,10 @@ impl Platform for MacPlatform {
         true
     }
 
+    fn supports_colour(&self) -> bool {
+        screenshots()
+    }
+
     fn start_video(
         &self,
         display: u32,
@@ -237,9 +248,11 @@ impl Platform for MacPlatform {
         gate: Gate,
         sink: VideoSink,
     ) -> Result<Box<dyn VideoStream>, String> {
-        let encoded = sink.clone();
+        // Main pictures go through it, so that the colour knows their order.
+        let stills = Arc::new(Stills::new(config, gate.clone(), sink.clone()));
+        let encoded = stills.clone();
         let encoder = Encoder::new(config, move |frame| {
-            encoded(match frame {
+            encoded.emit(match frame {
                 Ok(frame) => VideoEvent::Frame(frame),
                 Err(error) => VideoEvent::Stopped(error),
             });
@@ -249,8 +262,9 @@ impl Platform for MacPlatform {
             last: None,
             keyframe_due: true,
             started: Instant::now(),
+            stills: stills.clone(),
         }));
-        let (feed, events) = (pipeline.clone(), sink.clone());
+        let (feed, events, changes) = (pipeline.clone(), sink.clone(), stills.clone());
         let capture = Capture::start(
             display,
             config.width,
@@ -260,6 +274,7 @@ impl Platform for MacPlatform {
                 CaptureEvent::Frame(image) => {
                     let mut pipeline = feed.lock();
                     pipeline.last = Some(image);
+                    changes.changed();
                     if gate() {
                         if let Err(error) = pipeline.encode_last() {
                             events(VideoEvent::Stopped(error));
@@ -270,9 +285,19 @@ impl Platform for MacPlatform {
                 CaptureEvent::Stopped(reason) => events(VideoEvent::Stopped(reason)),
             },
         )?;
+        // The colour of a still screen: a screenshot of the same content, as
+        // long as it is the size of the pictures.
+        let watch = match capture.shooter(config.width, config.height) {
+            Some(shooter) if config.colour => {
+                Watch::start(stills.clone(), move || shooter.take().map(|p| (p, 0))).ok()
+            }
+            _ => None,
+        };
         Ok(Box::new(MacVideo {
+            _watch: watch,
             _capture: capture,
             pipeline,
+            stills,
             sink,
         }))
     }
@@ -292,6 +317,14 @@ impl Platform for MacPlatform {
                 sink.lock()(&samples);
             }
         })?))
+    }
+
+    fn mic_support(&self) -> crate::remote::mic::Support {
+        super::mic_macos::support()
+    }
+
+    fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
+        Ok(Box::new(super::mic_macos::CableMic::start()?))
     }
 }
 

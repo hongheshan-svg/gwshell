@@ -468,6 +468,14 @@ impl Platform for LinuxPlatform {
     fn start_audio(&self, sink: AudioSink) -> Result<AudioStream, String> {
         Ok(Box::new(Parec::start(sink)?))
     }
+
+    fn mic_support(&self) -> crate::remote::mic::Support {
+        super::mic_linux::support()
+    }
+
+    fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
+        Ok(Box::new(super::mic_linux::VirtualMic::start()?))
+    }
 }
 
 impl InputSink for Injector {

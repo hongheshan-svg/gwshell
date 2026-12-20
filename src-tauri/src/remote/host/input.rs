@@ -71,7 +71,7 @@ fn direction(down: bool) -> Direction {
 }
 
 /// Whole steps to send now; the fraction waits for the next event.
-fn take_whole(remainder: &mut f64, delta: f64, limit: f64) -> i32 {
+pub(super) fn take_whole(remainder: &mut f64, delta: f64, limit: f64) -> i32 {
     if !delta.is_finite() {
         return 0;
     }

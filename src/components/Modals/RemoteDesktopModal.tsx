@@ -4,6 +4,7 @@ import { X } from 'lucide-react';
 import { useAppStore } from '../../stores/appStore';
 import { useEscapeClose } from '../../lib/useEscapeClose';
 import { GroupSelectField } from './GroupSelectField';
+import { isMemberHost } from '../../lib/remoteDesktop/devices';
 import type { SessionConfig } from '../../types';
 
 /** Create or edit a remote desktop asset: device code plus access password. */
@@ -22,7 +23,9 @@ export const RemoteDesktopModal: React.FC = () => {
   const [touched, setTouched] = useState(false);
 
   const digits = code.replace(/[\s-]/g, '');
-  const codeValid = /^\d{12}$/.test(digits);
+  // A device of My devices has no code or password: the list names it.
+  const member = isMemberHost(editing?.host);
+  const codeValid = member || /^\d{12}$/.test(digits);
 
   const close = () => {
     setShow(false);
@@ -39,7 +42,7 @@ export const RemoteDesktopModal: React.FC = () => {
       name: name.trim() || digits,
       session_type: 'remotedesktop',
       auth_method: 'password',
-      host: digits,
+      host: member ? editing?.host : digits,
       // Blank keeps the saved password when editing.
       password: password || undefined,
       group: group.trim() || undefined,
@@ -93,7 +96,8 @@ export const RemoteDesktopModal: React.FC = () => {
               type="text"
               inputMode="numeric"
               autoFocus
-              value={code}
+              value={member ? '' : code}
+              disabled={member}
               placeholder="000 000 000 000"
               className={codeError ? 'input-error' : ''}
               onChange={(e) => setCode(e.target.value)}

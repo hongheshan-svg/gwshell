@@ -156,6 +156,8 @@ pub async fn export_sessions_data(
     let state = state.inner().clone();
     tokio::task::spawn_blocking(move || -> Result<usize, String> {
         let mut sessions = state.db.get_sessions()?;
+        // The devices of "My devices" belong to this computer's list.
+        sessions.retain(|s| !crate::remote::member_sessions::is_member_session(s));
         if let Some(ids) = session_ids {
             let allow: HashSet<String> = ids.into_iter().collect();
             sessions.retain(|s| allow.contains(&s.id));
@@ -325,7 +327,12 @@ pub async fn import_ssh_config(
 /// every connect / list call queued behind that lock until the import ends.
 /// The cache is reloaded even when a save fails, so it never drifts from what
 /// actually reached the DB.
-fn persist_imported(state: &Arc<AppState>, imported: Vec<SessionConfig>) -> Result<usize, String> {
+fn persist_imported(
+    state: &Arc<AppState>,
+    mut imported: Vec<SessionConfig>,
+) -> Result<usize, String> {
+    // Another computer's list of devices means nothing here.
+    imported.retain(|s| !crate::remote::member_sessions::is_member_session(s));
     let count = imported.len();
     let saved = imported
         .iter()

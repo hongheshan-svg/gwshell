@@ -1,6 +1,6 @@
 //! Capture loop with software H.264, for systems without a hardware path yet.
 
-use super::colour::{self, ColourEncoder};
+use super::stills::Stills;
 use super::{EncodedFrame, EncoderConfig, Gate, VideoEvent, VideoSink, VideoStream};
 use crate::remote::protocol::Codec;
 use openh264::encoder::{
@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// A BGRA picture in system memory.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Picture {
     pub pixels: Vec<u8>,
     pub width: usize,
@@ -304,62 +304,6 @@ pub(super) fn share_out(encoder: &mut Encoder) {
     }
 }
 
-/// The colour pictures that follow still ones.
-#[derive(Default)]
-struct Tint {
-    encoder: Option<ColourEncoder>,
-    /// When the last picture went out, if its colour is still to come.
-    since: Option<Instant>,
-    /// Not before then: the gate was shut, and asking counts as a miss.
-    retry: Option<Instant>,
-    failed: bool,
-}
-
-impl Tint {
-    fn due(&mut self, now: Instant) {
-        self.since = Some(now);
-    }
-
-    /// The screen held still for long enough. Asked every beat, so cheap.
-    fn ready(&self) -> bool {
-        let now = Instant::now();
-        !self.failed
-            && self.since.is_some_and(|at| now - at >= colour::STILL)
-            && !self.retry.is_some_and(|at| now < at)
-    }
-
-    /// The gate was shut; it is asked rarely, as every miss slows the stream.
-    fn shut(&mut self) {
-        self.retry = Some(Instant::now() + colour::RETRY);
-    }
-
-    fn send(&mut self, picture: &Picture, config: EncoderConfig, start: Instant, sink: &VideoSink) {
-        self.since = None;
-        // Scaled pictures have no more colour to give.
-        let (width, height) = (picture.width, picture.height);
-        if (width, height) != (config.width as usize, config.height as usize) || width % 2 != 0 {
-            return;
-        }
-        let made = match &mut self.encoder {
-            Some(encoder) => encoder.encode(picture),
-            None => ColourEncoder::new(width, height, config.fps)
-                .and_then(|encoder| self.encoder.insert(encoder).encode(picture)),
-        };
-        match made {
-            Ok(data) => sink(VideoEvent::Colour(EncodedFrame {
-                codec: Codec::H264,
-                keyframe: true,
-                data,
-                capture_us: start.elapsed().as_micros() as u64,
-            })),
-            Err(error) => {
-                eprintln!("[remote] colour picture failed: {error}");
-                self.failed = true;
-            }
-        }
-    }
-}
-
 /// Until the next look at a gate that was shut.
 pub const RETRY: Duration = Duration::from_millis(2);
 
@@ -378,8 +322,8 @@ pub fn run<G: Grabber>(
     let mut next = started;
     // A change seen while the gate was shut still has to be shown later.
     let mut pending = false;
-    // Whether the last picture sent still lacks its full colour.
-    let mut tint = Tint::default();
+    // The colour that follows a still screen, made on a thread of its own.
+    let stills = Stills::new(config, gate.clone(), sink.clone());
     while !controls.stopped() {
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
         let begun = Instant::now();
@@ -389,15 +333,15 @@ pub fn run<G: Grabber>(
         } else {
             interval
         };
-        pending |= grabber.grab(&mut picture, wait)?;
+        let changed = grabber.grab(&mut picture, wait)?;
+        if changed {
+            stills.changed();
+        }
+        pending |= changed;
         let keyframe = controls.keyframe_due();
         if picture.pixels.is_empty() || !(pending || keyframe) {
-            if config.colour && tint.ready() {
-                if gate() {
-                    tint.send(&picture, config, started, sink);
-                } else {
-                    tint.shut();
-                }
+            if !picture.pixels.is_empty() && stills.ready() {
+                stills.offer(|| Some((picture.clone(), 0)));
             }
             next = begun + interval;
             continue;
@@ -410,6 +354,7 @@ pub fn run<G: Grabber>(
         next = (next + interval).max(Instant::now());
         if let Some(bitrate) = controls.take_bitrate() {
             set_bitrate(&mut encoder, bitrate);
+            stills.set_bitrate(bitrate);
         }
         if keyframe {
             controls.set_keyframe_due(false);
@@ -423,8 +368,8 @@ pub fn run<G: Grabber>(
         let stream = encoder.encode(&yuv).map_err(|e| e.to_string())?;
         let data = stream.to_vec();
         if !data.is_empty() {
-            tint.due(Instant::now());
-            sink(VideoEvent::Frame(EncodedFrame {
+            stills.encoded();
+            stills.emit(VideoEvent::Frame(EncodedFrame {
                 codec: Codec::H264,
                 keyframe: matches!(stream.frame_type(), FrameType::IDR),
                 data,
@@ -507,7 +452,10 @@ mod tests {
         let next = || match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             VideoEvent::Frame(frame) => frame,
             VideoEvent::Stopped(error) => panic!("{error}"),
-            VideoEvent::Colour(_) | VideoEvent::Size(..) | VideoEvent::Behind => unreachable!(),
+            VideoEvent::Colour(_)
+            | VideoEvent::ColourHalf(..)
+            | VideoEvent::Size(..)
+            | VideoEvent::Behind => unreachable!(),
         };
         let first = next();
         assert!(first.keyframe);
@@ -609,7 +557,7 @@ mod tests {
         let (frame, waited) = tinted.unwrap();
         assert!(frame.keyframe && frame.data.starts_with(&[0, 0, 0, 1, 0x67]));
         assert!(
-            waited >= colour::STILL - Duration::from_millis(30),
+            waited >= super::super::stills::STILL - Duration::from_millis(30),
             "{waited:?}"
         );
         // Once per still screen.

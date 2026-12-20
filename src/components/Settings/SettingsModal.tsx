@@ -25,6 +25,7 @@ import { ShortcutEditor } from './ShortcutEditor';
 import { VaultSection } from './VaultSection';
 import { HotkeyRecorder } from './HotkeyRecorder';
 import { RemoteHostSection } from './RemoteHostSection';
+import { RemoteDevicesSection } from './RemoteDevicesSection';
 import { StorageSection } from './StorageSection';
 import {
   NumInput,
@@ -458,7 +459,12 @@ export const SettingsModal: React.FC = () => {
 
             {activeNav === 'agent-ai' && <AiSettingsSection />}
             {activeNav === 'vault' && <VaultSection open={showSettings && activeNav === 'vault'} />}
-            {activeNav === 'remote-host' && <RemoteHostSection />}
+            {activeNav === 'remote-host' && (
+              <>
+                <RemoteHostSection />
+                <RemoteDevicesSection />
+              </>
+            )}
             {activeNav === 'storage' && <StorageSection />}
           </div>
         </div>

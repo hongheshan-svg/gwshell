@@ -70,16 +70,21 @@ fn add_icon(app: &AppHandle, english: bool) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Whether the app speaks English, for texts shown by the system.
+pub fn english(db: &crate::database::Database) -> bool {
+    db.load_app_settings()
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .and_then(|settings| Some(settings.get("language")?.as_str()?.starts_with(['e', 'E'])))
+        .unwrap_or(false)
+}
+
 /// Hide the window behind an icon in the tray.
 pub async fn hide(app: &AppHandle) {
     let state = app.state::<Arc<AppState>>().inner().clone();
-    let settings = tokio::task::spawn_blocking(move || state.db.load_app_settings()).await;
-    let english = settings
-        .ok()
-        .and_then(|loaded| loaded.ok().flatten())
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-        .and_then(|settings| Some(settings.get("language")?.as_str()?.starts_with(['e', 'E'])))
-        .unwrap_or(false);
+    let english = tokio::task::spawn_blocking(move || english(&state.db)).await;
+    let english = english.unwrap_or(false);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(window) = handle.get_webview_window("main") else {

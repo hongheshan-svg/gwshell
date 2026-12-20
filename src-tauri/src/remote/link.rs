@@ -3,12 +3,12 @@
 use super::auth::{AttemptLimiter, Exchange};
 use super::protocol::{
     read_message, write_message, Handshake, RejectReason, VideoHeader, ALPN, MAX_HANDSHAKE_LEN,
-    MAX_VIDEO_LEN,
+    MAX_VIDEO_LEN, MEMBER_ALPN,
 };
 use super::visitors::is_temporary;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use iroh::endpoint::{Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDS: i32 = 3;
 pub const PICTURES: i32 = 2;
 pub const TUNNELS: i32 = 1;
+/// The colour of a picture that holds still comes after everything else the
+/// user waits for, so it never holds up a main picture, and shares what is
+/// left with files.
+pub const COLOUR: i32 = 0;
+/// How often to see whether colour on its way is still of use.
+const ASK_AGAIN: Duration = Duration::from_millis(20);
 
 pub fn first(stream: &SendStream, priority: i32) {
     // Fails only for a stream that is over anyway.
@@ -39,6 +45,8 @@ pub struct Link {
     /// Opened with a one-time password.
     pub temporary: bool,
     pub wish: Wish,
+    /// Let in as one of the user's own devices, with no password.
+    pub member: bool,
 }
 
 /// What to do about someone who controls the host already.
@@ -100,9 +108,18 @@ where
 
 /// Controller side: reach the host.
 pub async fn dial(endpoint: &Endpoint, host: EndpointAddr) -> Result<Connection, LinkError> {
+    dial_with(endpoint, host, ALPN).await
+}
+
+/// The same, for a protocol other than the password login.
+pub async fn dial_with(
+    endpoint: &Endpoint,
+    host: EndpointAddr,
+    alpn: &[u8],
+) -> Result<Connection, LinkError> {
     bounded(DIAL_TIMEOUT, "connecting", async {
         endpoint
-            .connect(host, ALPN)
+            .connect(host, alpn)
             .await
             .map_err(|e| LinkError::Failed(e.to_string()))
     })
@@ -185,6 +202,7 @@ async fn authenticate_to_host(
             peer_name: device_name,
             temporary,
             wish,
+            member: false,
         }),
         Handshake::Accepted { .. } => Err(LinkError::HostUnverified),
         Handshake::Rejected { reason } => Err(LinkError::Rejected(reason)),
@@ -276,7 +294,106 @@ async fn authenticate_controller(
         peer_name,
         temporary,
         wish: Wish { take_over, watch },
+        member: false,
     })
+}
+
+/// Controller side, on a connection made with `MEMBER_ALPN` to the endpoint
+/// id of a device from the list: iroh has proven the host's id, and the host
+/// checks ours against its list.
+pub async fn introduce_member(
+    connection: Connection,
+    device_name: &str,
+    wish: Wish,
+) -> Result<Link, LinkError> {
+    let result = bounded(HANDSHAKE_TIMEOUT, "authentication", async {
+        let (mut tx, mut rx) = connection
+            .open_bi()
+            .await
+            .map_err(|e| LinkError::Failed(e.to_string()))?;
+        first(&tx, HANDS);
+        let hello = Handshake::Member {
+            device_name: device_name.to_string(),
+            take_over: wish.take_over,
+            watch: wish.watch,
+        };
+        write_message(&mut tx, &hello).await?;
+        match read_message(&mut rx, MAX_HANDSHAKE_LEN).await? {
+            Handshake::Accepted { device_name, .. } => Ok(Link {
+                connection: connection.clone(),
+                control_tx: tx,
+                control_rx: rx,
+                peer_name: device_name,
+                temporary: false,
+                wish,
+                member: true,
+            }),
+            Handshake::Rejected { reason } => Err(LinkError::Rejected(reason)),
+            _ => Err(LinkError::Failed("unexpected handshake message".into())),
+        }
+    })
+    .await;
+    if result.is_err() {
+        // A host that does not know this device closes without a word.
+        let _ = timeout(Duration::from_secs(1), connection.closed()).await;
+        let refused = is_closed_for(&connection, NOT_A_MEMBER);
+        connection.close(1u32.into(), b"authentication failed");
+        if refused {
+            return Err(LinkError::Rejected(RejectReason::NotMember));
+        }
+    }
+    result
+}
+
+/// Why a host turned a device away that is not in its list.
+const NOT_A_MEMBER: &[u8] = b"not a member";
+
+/// Host side on `MEMBER_ALPN`. A peer that `is_member` does not say yes to is
+/// turned away before a single byte is read from it.
+pub async fn accept_member(
+    connection: Connection,
+    is_member: impl FnOnce(&EndpointId) -> bool,
+    device_name: &str,
+) -> Result<Link, LinkError> {
+    let peer = connection.remote_id();
+    if connection.alpn() != MEMBER_ALPN || !is_member(&peer) {
+        connection.close(2u32.into(), NOT_A_MEMBER);
+        return Err(LinkError::Rejected(RejectReason::NotMember));
+    }
+    let result = bounded(HANDSHAKE_TIMEOUT, "authentication", async {
+        let (mut tx, mut rx) = connection
+            .accept_bi()
+            .await
+            .map_err(|e| LinkError::Failed(e.to_string()))?;
+        first(&tx, HANDS);
+        let Handshake::Member {
+            device_name: peer_name,
+            take_over,
+            watch,
+        } = read_message(&mut rx, MAX_HANDSHAKE_LEN).await?
+        else {
+            return Err(LinkError::Failed("expected a member hello".into()));
+        };
+        let accepted = Handshake::Accepted {
+            tag: Vec::new(),
+            device_name: device_name.to_string(),
+        };
+        write_message(&mut tx, &accepted).await?;
+        Ok(Link {
+            connection: connection.clone(),
+            control_tx: tx,
+            control_rx: rx,
+            peer_name,
+            temporary: false,
+            wish: Wish { take_over, watch },
+            member: true,
+        })
+    })
+    .await;
+    if result.is_err() {
+        connection.close(1u32.into(), b"authentication failed");
+    }
+    result
 }
 
 async fn reject(tx: &mut SendStream, reason: RejectReason) -> LinkError {
@@ -364,15 +481,105 @@ pub async fn send_frame(
     })
 }
 
-/// Receive the next frame, header included, exactly as the WebView expects it.
+/// Send the colour of a picture, which may take long on a slow line. Nothing
+/// waits for it, and `wanted` is asked all the while: as soon as a newer
+/// picture is out, what is left of it would only take room from that.
+pub async fn send_colour(
+    connection: &Connection,
+    header: &VideoHeader,
+    payload: &[u8],
+    wanted: impl Fn() -> bool,
+) -> Result<(), String> {
+    let mut stream = connection.open_uni().await.map_err(|e| e.to_string())?;
+    first(&stream, COLOUR);
+    let head = header.encode();
+    for piece in std::iter::once(&head[..]).chain(payload.chunks(16 * 1024)) {
+        let done = {
+            let mut writing = std::pin::pin!(stream.write_all(piece));
+            loop {
+                tokio::select! {
+                    done = &mut writing => break Some(done),
+                    () = tokio::time::sleep(ASK_AGAIN) => {
+                        if !wanted() {
+                            break None;
+                        }
+                    }
+                }
+            }
+        };
+        match done {
+            Some(done) => done.map_err(|e| e.to_string())?,
+            None => {
+                let _ = stream.reset(0u32.into());
+                return Ok(());
+            }
+        }
+    }
+    stream.finish().map_err(|e| e.to_string())?;
+    // Most of it may still wait on this side.
+    let mut arrived = std::pin::pin!(stream.stopped());
+    loop {
+        tokio::select! {
+            _ = &mut arrived => return Ok(()),
+            () = tokio::time::sleep(ASK_AGAIN) => {
+                if !wanted() {
+                    let _ = stream.reset(0u32.into());
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// What arrives on the streams of pictures.
+pub enum Arriving {
+    /// A picture, header included, exactly as the WebView expects it.
+    Picture(Vec<u8>),
+    /// The colour of one, which must not hold up the pictures after it. Gives
+    /// nothing if the other side thought better of it.
+    Colour(std::pin::Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>>),
+}
+
+/// The next picture, in the order they were sent, or colour that begins.
+pub async fn next_frame(connection: &Connection) -> Result<(u8, Arriving), String> {
+    loop {
+        let mut stream = connection.accept_uni().await.map_err(|e| e.to_string())?;
+        let mut frame = vec![0; VideoHeader::LEN];
+        if let Err(error) = stream.read_exact(&mut frame).await {
+            // Colour that was given up before it began.
+            if connection.close_reason().is_none() {
+                continue;
+            }
+            return Err(error.to_string());
+        }
+        let header = VideoHeader::decode(&frame)?;
+        let rest = async move {
+            let data = stream.read_to_end(MAX_VIDEO_LEN).await;
+            frame.extend(data.map_err(|e| e.to_string())?);
+            Ok::<_, String>(frame)
+        };
+        let arriving = if header.colour {
+            Arriving::Colour(Box::pin(async move { rest.await.ok() }))
+        } else {
+            Arriving::Picture(rest.await?)
+        };
+        return Ok((header.view, arriving));
+    }
+}
+
+/// The next frame of any kind.
+#[cfg(test)]
 pub async fn receive_frame(connection: &Connection) -> Result<Vec<u8>, String> {
-    let mut stream = connection.accept_uni().await.map_err(|e| e.to_string())?;
-    let frame = stream
-        .read_to_end(VideoHeader::LEN + MAX_VIDEO_LEN)
-        .await
-        .map_err(|e| e.to_string())?;
-    VideoHeader::decode(&frame)?;
-    Ok(frame)
+    loop {
+        match next_frame(connection).await?.1 {
+            Arriving::Picture(frame) => return Ok(frame),
+            Arriving::Colour(frame) => {
+                if let Some(frame) = frame.await {
+                    return Ok(frame);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -478,6 +685,7 @@ pub mod tests {
             width: 64,
             height: 48,
             colour: false,
+            half: 0,
         };
         let payload = vec![7u8; 300_000];
         let (sent, frame) = tokio::join!(
@@ -572,6 +780,7 @@ pub mod tests {
                         width: 3840,
                         height: 2160,
                         colour: false,
+                        half: 0,
                     };
                     drop(
                         send_frame(&connection, &header, &vec![7; len])
@@ -681,6 +890,7 @@ pub mod tests {
                         width: 1920,
                         height: 1080,
                         colour: false,
+                        half: 0,
                     };
                     drop(
                         send_frame(&connection, &header, &vec![7; len])
@@ -706,5 +916,58 @@ pub mod tests {
                 times[count * 9 / 10]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn colour_on_its_way_holds_up_no_picture_and_can_be_given_up() {
+        let (controller, host, _endpoints) = connected_pair().await;
+        let header = |sequence, colour| VideoHeader {
+            view: 0,
+            codec: Codec::H264,
+            keyframe: true,
+            sequence,
+            capture_us: 0,
+            width: 16,
+            height: 16,
+            colour,
+            half: u8::from(colour),
+        };
+        // Colour that never ends, then a picture.
+        let mut slow = host.connection.open_uni().await.unwrap();
+        slow.write_all(&header(1, true).encode()).await.unwrap();
+        let _sent = send_frame(&host.connection, &header(2, false), &[5; 100])
+            .await
+            .unwrap();
+        let wait = Duration::from_secs(5);
+        let next = || tokio::time::timeout(wait, next_frame(&controller.connection));
+        let (0, Arriving::Colour(colour)) = next().await.unwrap().unwrap() else {
+            panic!("the colour of view 0 came first");
+        };
+        let (0, Arriving::Picture(picture)) = next().await.unwrap().unwrap() else {
+            panic!("held up");
+        };
+        assert_eq!(VideoHeader::decode(&picture).unwrap().sequence, 2);
+        slow.reset(0u32.into()).unwrap();
+        assert!(tokio::time::timeout(wait, colour).await.unwrap().is_none());
+
+        // More than fits on its way while nobody reads, and no longer wanted.
+        let (useless, large) = (header(2, true), vec![1; 30_000_000]);
+        let sending = send_colour(&host.connection, &useless, &large, || false);
+        tokio::time::timeout(wait, sending).await.unwrap().unwrap();
+        // Wanted to the end.
+        let connection = host.connection.clone();
+        let kept = tokio::spawn(async move {
+            send_colour(&connection, &header(3, true), &[7; 300_000], || true).await
+        });
+        let frame = loop {
+            let (0, Arriving::Colour(colour)) = next().await.unwrap().unwrap() else {
+                panic!("not a picture");
+            };
+            if let Some(frame) = tokio::time::timeout(wait, colour).await.unwrap() {
+                break frame;
+            }
+        };
+        assert_eq!(frame.len(), VideoHeader::LEN + 300_000);
+        kept.await.unwrap().unwrap();
     }
 }

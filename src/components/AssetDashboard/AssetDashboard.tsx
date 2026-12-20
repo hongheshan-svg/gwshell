@@ -13,6 +13,7 @@ import type { MetricsSnapshot } from '../../types/serverMetrics';
 import { ProtocolIcon } from '../Icons/BrandIcons';
 import { HostDashCard } from './HostDashCard';
 import './AssetDashboard.css';
+import { MEMBER_GROUP } from '../../lib/remoteDesktop/devices';
 
 interface Props {
   sessions: SessionConfig[]; // already filtered (pass filteredSessions)
@@ -261,7 +262,11 @@ export const AssetDashboard: React.FC<Props> = ({
           {(groups.size > 1 || groupName !== UNGROUPED_SENTINEL) && (
             <div className="dash-group-title">
               <span>
-                {groupName === UNGROUPED_SENTINEL ? t('dash_ungrouped', 'Ungrouped') : groupName}
+                {groupName === UNGROUPED_SENTINEL
+                  ? t('dash_ungrouped', 'Ungrouped')
+                  : groupName === MEMBER_GROUP
+                    ? t('remote_devices_title')
+                    : groupName}
               </span>
               <span className="dash-group-count">{groupSessions.length}</span>
             </div>
