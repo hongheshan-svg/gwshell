@@ -25,6 +25,7 @@ import { ShortcutEditor } from './ShortcutEditor';
 import { VaultSection } from './VaultSection';
 import { HotkeyRecorder } from './HotkeyRecorder';
 import { RemoteHostSection } from './RemoteHostSection';
+import { RemoteAccountSection } from './RemoteAccountSection';
 import { RemoteDevicesSection } from './RemoteDevicesSection';
 import { StorageSection } from './StorageSection';
 import {
@@ -463,6 +464,7 @@ export const SettingsModal: React.FC = () => {
               <>
                 <RemoteHostSection />
                 <RemoteDevicesSection />
+                <RemoteAccountSection />
               </>
             )}
             {activeNav === 'storage' && <StorageSection />}

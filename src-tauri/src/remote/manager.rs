@@ -144,6 +144,8 @@ pub struct Request {
     pub join: bool,
     /// One of the user's own devices, which needs no password.
     pub member: bool,
+    /// Joining by account: the code to compare with the other screen.
+    pub compare: String,
 }
 
 type Teller = Arc<dyn Fn(Tell) + Send + Sync>;
@@ -155,6 +157,8 @@ enum Tell {
     Asked,
     /// The pairing code is no longer good.
     Pairing,
+    /// The state of the account sign-in changed.
+    Account,
 }
 
 struct Asking {
@@ -320,6 +324,8 @@ pub struct RemoteManager {
     leftovers: Mutex<HashMap<String, Leftover>>,
     /// The user's own computers, which trust each other.
     pub devices: Arc<Devices>,
+    /// The sign-in that lets the user's computers find each other.
+    account: account_api::AccountState,
     /// Accepts connections for `DEVICES_ALPN` while hosting is off.
     door: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Not the app's handle itself: dropping one links the whole window
@@ -639,6 +645,7 @@ impl RemoteManager {
             tokio::spawn(async move { endpoint.close().await });
         }
         self.arrange(state, app, config, servers).await?;
+        self.account_resume(state).await;
         let _ = app.emit(HOST_EVENT, ());
         Ok(())
     }
@@ -1226,6 +1233,7 @@ impl RemoteManager {
                 left: 0,
                 join: false,
                 member: link.member,
+                compare: String::new(),
             },
             until,
             answer,
@@ -2388,3 +2396,6 @@ mod tests {
 #[path = "manager_devices.rs"]
 mod devices_api;
 pub use devices_api::{DevicesView, PairingView};
+#[path = "manager_account.rs"]
+mod account_api;
+pub use account_api::AccountView;

@@ -75,6 +75,7 @@ interface Servers {
   relay: string;
   lookup: string;
   proxy: string;
+  login: string;
 }
 
 const SERVICE_POLL_MS = 2000;
@@ -114,7 +115,13 @@ const RemoteServers: React.FC = () => {
     <input
       className="settings-input"
       style={{ width: 260 }}
-      placeholder={key === 'proxy' ? t('remote_proxy_none') : t('remote_servers_public')}
+      placeholder={
+        key === 'proxy'
+          ? t('remote_proxy_none')
+          : key === 'login'
+            ? t('remote_servers_login_none')
+            : t('remote_servers_public')
+      }
       value={servers[key]}
       onChange={(e) => setServers({ ...servers, [key]: e.target.value })}
     />
@@ -130,6 +137,9 @@ const RemoteServers: React.FC = () => {
       </Row>
       <Row label={t('remote_proxy')} desc={t('remote_proxy_desc')}>
         {field('proxy')}
+      </Row>
+      <Row label={t('remote_servers_login')} desc={t('remote_servers_login_desc')}>
+        {field('login')}
       </Row>
       <Row label={t('remote_servers_apply')} desc={message ?? t('remote_servers_apply_desc')}>
         <button type="button" className="btn" disabled={busy} onClick={() => void save()}>

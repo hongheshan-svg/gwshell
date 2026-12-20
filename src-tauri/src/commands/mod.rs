@@ -1,6 +1,7 @@
 pub mod metrics;
 pub mod pty;
 pub mod remote;
+pub mod remote_account;
 pub mod remote_devices;
 pub mod serial;
 pub mod sftp;

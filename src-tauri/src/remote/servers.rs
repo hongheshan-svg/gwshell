@@ -19,6 +19,9 @@ pub struct Servers {
     /// An HTTP or SOCKS5 proxy for the way to both servers. Direct connections between
     /// the computers do not use it. Stored as it is, so without a password.
     pub proxy: String,
+    /// A login server of the user's own, so that signing in with an account
+    /// lets their computers find each other. Empty: the feature stays hidden.
+    pub login: String,
 }
 
 fn check_proxy(address: &str) -> Result<(), String> {
@@ -52,7 +55,11 @@ impl Servers {
             relay: self.relay.trim().into(),
             lookup: self.lookup.trim().into(),
             proxy: self.proxy.trim().into(),
+            login: self.login.trim().into(),
         };
+        if !servers.login.is_empty() {
+            super::account::check_login_address(&servers.login)?;
+        }
         if !servers.proxy.is_empty() {
             check_proxy(&servers.proxy)?;
         }
@@ -163,5 +170,24 @@ mod tests {
         assert!(servers("", "relay.example.com").cleaned().is_err());
         let public = Servers::default().cleaned().unwrap();
         assert_eq!(public.lookup_url(), N0_DNS_PKARR_RELAY_PROD);
+    }
+
+    #[test]
+    fn the_login_server_is_https_or_loopback() {
+        let with = |login: &str| Servers {
+            login: login.into(),
+            ..Default::default()
+        };
+        let own = with(" https://login.example.com ").cleaned().unwrap();
+        assert_eq!(own.login, "https://login.example.com");
+        assert!(with("http://127.0.0.1:8787").cleaned().is_ok());
+        assert!(with("").cleaned().unwrap().login.is_empty());
+        for bad in [
+            "http://login.example.com",
+            "login.example.com",
+            "https://a:b@x.test",
+        ] {
+            assert!(with(bad).cleaned().is_err(), "{bad}");
+        }
     }
 }

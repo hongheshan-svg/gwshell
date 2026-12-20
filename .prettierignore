@@ -6,3 +6,4 @@ package-lock.json
 **/*.min.js
 src/i18n/locales/
 .remember/
+server/target
