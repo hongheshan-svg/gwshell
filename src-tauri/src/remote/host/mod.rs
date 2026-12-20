@@ -7,6 +7,8 @@ pub mod dimming;
 pub mod gamepad;
 #[cfg(any(test, target_os = "linux"))]
 pub mod gamma;
+#[cfg(any(test, windows))]
+mod hdr;
 pub mod input;
 pub mod keymap;
 #[cfg(target_os = "linux")]
@@ -44,6 +46,8 @@ mod windows_desktop;
 mod windows_dim;
 #[cfg(windows)]
 pub mod windows_encoder;
+#[cfg(windows)]
+mod windows_hdr;
 #[cfg(windows)]
 pub mod windows_sas;
 

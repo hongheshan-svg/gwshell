@@ -4,7 +4,7 @@ import { useAppStore } from '../stores/appStore';
 import { terminalInstances } from '../components/Terminal/terminalRegistry';
 import { resolveTerminalTheme } from '../lib/terminalThemes';
 
-const LANG_MAP: Record<string, 'zh' | 'en'> = {
+export const LANG_MAP: Record<string, 'zh' | 'en'> = {
   zh: 'zh',
   en: 'en',
   简体中文: 'zh',

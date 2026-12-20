@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 
 const SINK: &str = "gwshell_mic_sink";
 const SOURCE: &str = "gwshell_mic";
+/// The output of a computer without a sound card, while the microphone is on.
+const OUTPUT: &str = "gwshell_mic_output";
+/// What the sound server calls its own stand-in for a missing sound card.
+const NO_CARD: &str = "auto_null";
 /// What is in the names of everything made here, to find leftovers by.
 const MARK: &str = "gwshell_mic";
 const NAME: &str = "GWShell Microphone";
@@ -113,7 +117,14 @@ impl VirtualMic {
     }
 
     fn make(before: &crate::remote::mic::Defaults, mut guard: Child) -> Result<Self, String> {
+        // The server's stand-in goes away as soon as there is any other output,
+        // and then all sound would play into the microphone.
+        let no_card = before.sink.as_deref() == Some(NO_CARD);
         let made = (|| {
+            if no_card {
+                let sink = format!("sink_name={OUTPUT}");
+                run("pactl", &["load-module", "module-null-sink", &sink])?;
+            }
             run(
                 "pactl",
                 &[
@@ -135,13 +146,19 @@ impl VirtualMic {
             )?;
             // New devices may have taken over as the defaults.
             let after = parse_defaults(&run("pactl", &["info"])?);
-            if after.source != before.source {
-                if let Some(source) = &before.source {
+            let monitor = format!("{OUTPUT}.monitor");
+            let (sink, source) = if no_card {
+                (Some(OUTPUT), Some(monitor.as_str()))
+            } else {
+                (before.sink.as_deref(), before.source.as_deref())
+            };
+            if after.source.as_deref() != source {
+                if let Some(source) = source {
                     run("pactl", &["set-default-source", source])?;
                 }
             }
-            if after.sink != before.sink {
-                if let Some(sink) = &before.sink {
+            if after.sink.as_deref() != sink {
+                if let Some(sink) = sink {
                     run("pactl", &["set-default-sink", sink])?;
                 }
             }
@@ -212,7 +229,12 @@ mod tests {
         assert!(support().available);
         let before = parse_defaults(&run("pactl", &["info"]).unwrap());
         let mut mic = VirtualMic::start().unwrap();
-        assert_eq!(parse_defaults(&run("pactl", &["info"]).unwrap()), before);
+        let during = parse_defaults(&run("pactl", &["info"]).unwrap());
+        if before.sink.as_deref() == Some(NO_CARD) {
+            assert_eq!(during.sink.as_deref(), Some(OUTPUT));
+        } else {
+            assert_eq!(during, before);
+        }
         let sources = run("pactl", &["list", "sources"]).unwrap();
         assert!(
             sources.contains(&format!("Description: {NAME}\n")),
@@ -264,6 +286,10 @@ mod tests {
         println!("{loud} ms of sound after {late:?}, {outside} ms in the output");
         assert!(loud > 600 && outside == 0 && late < Duration::from_millis(150));
         drop(mic);
+        assert_eq!(
+            parse_defaults(&run("pactl", &["info"]).unwrap()).sink,
+            before.sink
+        );
         assert!(!run("pactl", &["list", "short", "modules"])
             .unwrap()
             .contains(MARK));

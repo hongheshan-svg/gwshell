@@ -6,6 +6,7 @@ use super::software::{self, Controls, Grabber, Picture};
 use super::stills::Stills;
 use super::windows_desktop::follow;
 use super::windows_encoder::{self, Encoder, Source};
+use super::windows_hdr::{self, Change, Watch};
 use super::windows_sas;
 use super::{
     AudioSink, AudioStream, EncoderConfig, Gate, InputSink, Platform, Size, VideoEvent, VideoSink,
@@ -129,10 +130,32 @@ impl Grabber for DxgiGrabber {
     }
 }
 
+/// The factor for the white of SDR programs if this display is in HDR now.
+fn hdr_scale(id: u32) -> Option<f32> {
+    windows_hdr::hdr_scale(monitor(id).ok()?.as_raw_hmonitor())
+}
+
+/// A display in HDR, captured as FP16 and made SDR on the card. None for an
+/// SDR display, so that it keeps its plain 8-bit capture, and when this
+/// cannot be set up, as that is still better than no picture.
+fn open_hdr(
+    id: u32,
+    config: EncoderConfig,
+    stills: &Arc<Stills>,
+) -> Option<(DxgiDuplicationApi, Encoder)> {
+    let scale = hdr_scale(id)?;
+    follow();
+    let formats = [DxgiDuplicationFormat::Rgba16F, DxgiDuplicationFormat::Bgra8];
+    let duplication = DxgiDuplicationApi::new_options(monitor(id).ok()?, &formats).ok()?;
+    let encoder = open_encoder(&duplication, config, stills, Some(scale)).ok()?;
+    Some((duplication, encoder))
+}
+
 fn open_encoder(
     duplication: &DxgiDuplicationApi,
     config: EncoderConfig,
     stills: &Arc<Stills>,
+    hdr: Option<f32>,
 ) -> Result<Encoder, String> {
     let desc = duplication.duplication_desc();
     // The mode is the upright desktop; the image comes as the panel scans it.
@@ -145,6 +168,7 @@ fn open_encoder(
         width,
         height,
         quarter_turns,
+        hdr,
     };
     let events = stills.clone();
     Encoder::new(duplication.device(), source, config, move |frame| {
@@ -169,8 +193,11 @@ fn run_hardware(
     let mut current = Some(first);
     while !controls.stopped() {
         let reopen = || {
+            if let Some(pair) = open_hdr(id, config, stills) {
+                return Ok(pair);
+            }
             let duplication = DxgiGrabber::open(id)?;
-            let encoder = open_encoder(&duplication, config, stills)?;
+            let encoder = open_encoder(&duplication, config, stills, None)?;
             Ok::<_, String>((duplication, encoder))
         };
         let Some((mut duplication, mut encoder)) = current.take().or_else(|| reopen().ok()) else {
@@ -181,8 +208,9 @@ fn run_hardware(
         // A new encoder starts over, so its first picture must be a keyframe.
         controls.set_keyframe_due(true);
         let (mut loaded, mut pending) = (false, false);
-        // Colour only comes from pictures in the format the main one is.
-        let mut sdr = true;
+        // HDR can be switched while this runs.
+        let mut watch =
+            Watch::new(monitor(id).map_or(std::ptr::null_mut(), |m| m.as_raw_hmonitor()));
         let mut next = Instant::now();
         while !controls.stopped() {
             // Wake early for a picture that is only waiting for its turn.
@@ -194,9 +222,7 @@ fn run_hardware(
             match duplication.acquire_next_frame(wait.as_millis() as u32) {
                 Ok(frame) => {
                     // Pointer-only updates leave the desktop image untouched.
-                    if frame.frame_info().LastPresentTime != 0 {
-                        sdr = windows_encoder::is_bgra8(frame.texture());
-                        encoder.load(frame.texture());
+                    if frame.frame_info().LastPresentTime != 0 && encoder.load(frame.texture()) {
                         stills.changed();
                         (loaded, pending) = (true, true);
                     }
@@ -205,10 +231,16 @@ fn run_hardware(
                 Err(Error::AccessLost) => break,
                 Err(error) => return Err(error.to_string()),
             }
+            match watch.poll() {
+                Change::Same => {}
+                Change::Scale(scale) => encoder.set_hdr_scale(scale),
+                // Open again, as for a lost duplication.
+                Change::Mode => break,
+            }
             let keyframe = controls.keyframe_due();
             let now = Instant::now();
             // Held still: the colour of the picture the encoder last had.
-            if loaded && sdr && !pending && !keyframe && stills.ready() {
+            if loaded && !pending && !keyframe && stills.ready() {
                 stills.offer(|| encoder.still().ok());
             }
             if !loaded || !(pending || keyframe) || now < next || !encoder.ready() {
@@ -637,8 +669,11 @@ impl Platform for WindowsPlatform {
         let events = sink.clone();
         let stills = Arc::new(Stills::new(config, gate.clone(), sink.clone()));
         let stream = software::spawn(sink, move |controls| {
+            if let Some(first) = open_hdr(display, config, &stills) {
+                return run_hardware(display, first, config, controls, &gate, &stills);
+            }
             let duplication = DxgiGrabber::open(display)?;
-            match open_encoder(&duplication, config, &stills) {
+            match open_encoder(&duplication, config, &stills, None) {
                 Ok(encoder) => {
                     let first = (duplication, encoder);
                     run_hardware(display, first, config, controls, &gate, &stills)

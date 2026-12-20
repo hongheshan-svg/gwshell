@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import './i18n';
 import type { ViewSetup } from './lib/remoteDesktop/windows';
+import { isPhone } from './lib/remoteDesktop/mobile';
 
 declare global {
   interface Window {
@@ -22,6 +23,11 @@ async function page(): Promise<React.ReactNode> {
     document.documentElement.dataset.theme = view.theme;
     const { RemoteViewWindow } = await import('./components/RemoteDesktop/RemoteViewWindow');
     return <RemoteViewWindow setup={view} />;
+  }
+  // The phone only controls other computers: no terminals, so no App.
+  if (isPhone(navigator.userAgent, window.location.search, import.meta.env.DEV)) {
+    const { MobileApp } = await import('./components/Mobile/MobileApp');
+    return <MobileApp />;
   }
   const { default: App } = await import('./App');
   return <App />;
