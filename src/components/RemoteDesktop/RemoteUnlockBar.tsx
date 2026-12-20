@@ -11,7 +11,9 @@ export const RemoteUnlockBar: React.FC<{ session: RemoteSession; state: RemoteSt
   const { t } = useTranslation();
   const [password, setPassword] = useState('');
   const [remember, setRemember] = useState(false);
-  const { unlocking, unlockSaved } = state;
+  const { unlocking, unlockSaved, unlockAuth, presence } = state;
+  // The saved password is not offered while it cannot be confirmed.
+  const savedUsable = unlockSaved && unlockAuth !== 'unavailable' && unlockAuth !== 'controlled';
 
   // Windows itself keeps programs of the user away from its sign-in screen.
   if (state.remoteWindows && !state.unattended) {
@@ -37,14 +39,18 @@ export const RemoteUnlockBar: React.FC<{ session: RemoteSession; state: RemoteSt
             ? 'remote_unlocking'
             : unlocking === 'failed'
               ? 'remote_unlock_failed'
-              : 'remote_locked',
+              : unlockAuth === 'cancelled' || unlockAuth === 'failed' || unlockAuth === 'timeout'
+                ? 'remote_unlock_not_confirmed'
+                : unlockAuth
+                  ? 'remote_unlock_cannot_confirm'
+                  : 'remote_locked',
         )}
       </span>
       <input
         type="password"
         autoComplete="off"
         value={password}
-        placeholder={t(unlockSaved ? 'remote_unlock_saved' : 'remote_unlock_password')}
+        placeholder={t(savedUsable ? 'remote_unlock_saved' : 'remote_unlock_password')}
         aria-label={t('remote_unlock_password')}
         onChange={(e) => setPassword(e.target.value)}
       />
@@ -52,13 +58,25 @@ export const RemoteUnlockBar: React.FC<{ session: RemoteSession; state: RemoteSt
         <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
         {t('remote_unlock_remember')}
       </label>
-      <button type="submit" disabled={unlocking === 'working' || (!password && !unlockSaved)}>
+      <button type="submit" disabled={unlocking === 'working' || (!password && !savedUsable)}>
         {t('remote_unlock')}
       </button>
       {unlockSaved && (
         <button type="button" onClick={() => void session.forgetUnlock()}>
           {t('remote_unlock_forget')}
         </button>
+      )}
+      {unlockSaved && presence.kind && (
+        <label>
+          <input
+            type="checkbox"
+            checked={presence.enabled}
+            onChange={(e) => void session.setPresence(e.target.checked)}
+          />
+          {t(
+            presence.kind === 'hello' ? 'remote_unlock_confirm_hello' : 'remote_unlock_confirm_mac',
+          )}
+        </label>
       )}
     </form>
   );

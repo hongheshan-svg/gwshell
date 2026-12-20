@@ -2,6 +2,8 @@
 //! memory: the video processor scales and converts them, and the graphics
 //! card's encoder reads the result directly.
 
+use super::software::Picture;
+use super::stills::unpitch;
 use super::{EncodedFrame, EncoderConfig};
 use crate::remote::protocol::Codec;
 use std::mem::ManuallyDrop;
@@ -54,6 +56,7 @@ pub struct Source {
 
 /// Scales BGRA pictures and converts them to NV12 on the GPU.
 struct Converter {
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     video: ID3D11VideoContext,
     processor: ID3D11VideoProcessor,
@@ -61,6 +64,8 @@ struct Converter {
     input: ID3D11VideoProcessorInputView,
     pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next: usize,
+    /// For readable copies of `source`, made when first needed.
+    staging: Option<ID3D11Texture2D>,
 }
 
 fn texture(
@@ -164,6 +169,7 @@ impl Converter {
                 })
                 .collect::<Win<Vec<_>>>()?;
             Ok(Self {
+                device: device.clone(),
                 context,
                 video,
                 processor,
@@ -171,6 +177,7 @@ impl Converter {
                 input: input.ok_or(E_POINTER)?,
                 pool,
                 next: 0,
+                staging: None,
             })
         }
     }
@@ -197,6 +204,15 @@ impl Converter {
     }
 }
 
+/// Whether a texture of the desktop is in the format the pictures are made
+/// from. A desktop in HDR is not, and its colours would be wrong.
+pub fn is_bgra8(texture: &ID3D11Texture2D) -> bool {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` outlives the call.
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+}
+
 struct Shared {
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
@@ -218,6 +234,8 @@ pub struct Encoder {
     settings: ICodecAPI,
     thread: Option<JoinHandle<()>>,
     fps: u32,
+    /// Quarter turns clockwise that the video processor gives each picture.
+    turns: u32,
     _manager: IMFDXGIDeviceManager,
     // Last: everything above must be released before Media Foundation stops.
     _foundation: MediaFoundation,
@@ -390,6 +408,7 @@ impl Encoder {
                     settings,
                     thread: Some(thread),
                     fps: config.fps,
+                    turns: source.quarter_turns,
                     _manager: manager,
                     _foundation: foundation,
                 });
@@ -406,6 +425,54 @@ impl Encoder {
                 .context
                 .CopyResource(&self.converter.source, picture);
         }
+    }
+
+    /// A copy of the current picture that the CPU can read, as the screen
+    /// scans it, and the quarter turns that stand it upright. It is a plain
+    /// BGRA copy of what the main picture is made from, without the pointer,
+    /// which neither has.
+    pub fn still(&mut self) -> Win<(Picture, u32)> {
+        let converter = &mut self.converter;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc` outlives the call.
+        unsafe { converter.source.GetDesc(&mut desc) };
+        let staging = match &converter.staging {
+            Some(staging) => staging.clone(),
+            None => {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..desc
+                };
+                let mut staging = None;
+                // SAFETY: both pointers outlive the call.
+                unsafe {
+                    converter
+                        .device
+                        .CreateTexture2D(&desc, None, Some(&mut staging))?
+                };
+                converter.staging.insert(staging.ok_or(E_POINTER)?).clone()
+            }
+        };
+        let (width, height) = (desc.Width as usize, desc.Height as usize);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the copy is of two textures of one size and format; mapped
+        // memory holds `RowPitch` bytes for each of the rows until Unmap, and
+        // is only read before that.
+        let picture = unsafe {
+            converter.context.CopyResource(&staging, &converter.source);
+            converter
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let len = pitch * height.saturating_sub(1) + width * 4;
+            let data = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len);
+            let picture = unpitch(data, width, height, pitch);
+            converter.context.Unmap(&staging, 0);
+            picture
+        };
+        Ok((picture, self.turns))
     }
 
     pub fn ready(&self) -> bool {

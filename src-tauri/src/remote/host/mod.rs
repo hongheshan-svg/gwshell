@@ -1,8 +1,9 @@
 //! The controlled side: screen capture, encoding and input injection.
 
 pub mod audio;
-#[cfg(any(test, not(target_os = "macos")))]
 mod colour;
+#[cfg(any(test, windows))]
+pub mod dimming;
 pub mod gamepad;
 #[cfg(any(test, target_os = "linux"))]
 pub mod gamma;
@@ -16,15 +17,31 @@ pub mod macos;
 pub mod macos_capture;
 #[cfg(target_os = "macos")]
 pub mod macos_encoder;
+#[cfg(target_os = "linux")]
+mod mic_linux;
+#[cfg(target_os = "macos")]
+mod mic_macos;
+#[cfg(windows)]
+mod mic_windows;
+#[cfg(target_os = "linux")]
+mod pipewire;
 pub mod resolution;
 pub mod session;
 pub mod shared;
-#[cfg(any(test, not(target_os = "macos")))]
+// On macOS only its pictures and colour are used.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub mod software;
+#[cfg(any(test, target_os = "linux"))]
+mod spa;
+mod stills;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]
 mod windows_desktop;
+#[cfg(windows)]
+mod windows_dim;
 #[cfg(windows)]
 pub mod windows_encoder;
 #[cfg(windows)]
@@ -36,6 +53,12 @@ use resolution::Resizer;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Put back monitors that an earlier run left dim.
+#[cfg(windows)]
+pub fn recover_dimming() {
+    windows_dim::recover();
+}
 
 /// This process is the unattended service's host, see `remote::unattended`.
 pub static UNATTENDED: AtomicBool = AtomicBool::new(false);
@@ -79,8 +102,11 @@ pub enum VideoEvent {
     Frame(EncodedFrame),
     /// The full-resolution colour of the last frame, once the screen has held
     /// still for a while. Always a keyframe of a stream of its own.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Colour(EncodedFrame),
+    /// U (1) or V (2) of that colour, each as a picture of the size of the
+    /// screen, for screens too large for the one of twice the height. Both
+    /// follow the same main picture, one after the other.
+    ColourHalf(u8, EncodedFrame),
     /// The capture ended on its own, e.g. permission revoked mid-session.
     Stopped(String),
     /// The size of the frames that follow, where it is not the one asked for.
@@ -195,6 +221,14 @@ pub trait Platform: Send + Sync {
     fn start_audio(&self, _sink: AudioSink) -> Result<AudioStream, String> {
         Err("this system cannot share its sound".into())
     }
+    /// Whether the controller's microphone can be played here.
+    fn mic_support(&self) -> crate::remote::mic::Support {
+        Default::default()
+    }
+    /// Make the virtual microphone and play into it until dropped.
+    fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
+        Err("this system has no virtual microphone".into())
+    }
 }
 
 fn type_password(
@@ -293,6 +327,12 @@ pub fn platform() -> Result<Arc<dyn Platform>, String> {
     return Ok(Arc::new(macos::MacPlatform));
     #[cfg(windows)]
     return Ok(Arc::new(windows::WindowsPlatform));
+    #[cfg(target_os = "linux")]
+    {
+        if wayland::is_wayland() {
+            return Ok(Arc::new(wayland::WaylandPlatform::default()));
+        }
+    }
     #[cfg(target_os = "linux")]
     return linux::LinuxPlatform::detect().map(|p| Arc::new(p) as _);
     #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]

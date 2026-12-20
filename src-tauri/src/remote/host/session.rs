@@ -1,6 +1,7 @@
 //! One controller's session on the host: streams video out, applies input.
 
 use super::audio::Packetizer;
+use super::colour;
 use super::gamepad::{self, Pads};
 use super::{
     AudioStream, EncodedFrame, EncoderConfig, InputSink, Note, Notes, Platform, Size, VideoEvent,
@@ -9,7 +10,8 @@ use super::{
 use crate::remote::awake::Awake;
 use crate::remote::bulk::{self, Rights, Slots};
 use crate::remote::clipboard::{Clip, ClipboardSync};
-use crate::remote::link::{self, room, send_frame, Link};
+use crate::remote::link::{self, room, send_colour, send_frame, Link};
+use crate::remote::mic::HostMic;
 use crate::remote::protocol::{
     read_message, write_message, Codec, Control, Cursor, Display, PowerAction, Secret, StrokePart,
     VideoHeader, MAX_CONTROL_LEN, MAX_VIEWS,
@@ -57,10 +59,19 @@ fn fit(display: &Display, max_edge: u32) -> (u32, u32) {
 }
 
 /// Whether a display's picture can come with its full colour: it has to be
-/// sent at its own size, and small enough for H.264 to hold it twice as high.
-fn fits_colour(display: &Display, (width, height): (u32, u32)) -> bool {
+/// sent at its own size, and small enough for H.264 to hold it twice as high,
+/// or, if the viewer takes halves, once as high. The bitrate cap must carry
+/// the colour picture in good time.
+fn fits_colour(
+    display: &Display,
+    (width, height): (u32, u32),
+    halves: bool,
+    ceiling_kbps: u32,
+) -> bool {
+    let (w, h) = (width as usize, height as usize);
     (width, height) == (display.width, display.height)
-        && u64::from(width) * u64::from(height) * 2 <= 3840 * 2160
+        && colour::fits(w, h, halves)
+        && colour::affordable(w, h, ceiling_kbps)
 }
 
 /// How one view's pictures get along on their way to the network.
@@ -73,6 +84,9 @@ struct Flow {
     /// The same in frames.
     travelling: AtomicU32,
     skipped: AtomicU32,
+    /// The sequence of the newest main picture handed to the network, so that
+    /// the colour of an older one is given up if it is still on its way.
+    newest: AtomicU32,
 }
 
 impl Flow {
@@ -233,7 +247,8 @@ fn worker(
                 });
                 let events = events.clone();
                 let sink = Arc::new(move |event| {
-                    let is_frame = matches!(event, VideoEvent::Frame(_) | VideoEvent::Colour(_));
+                    // Colour does not count: the next picture goes ahead of it.
+                    let is_frame = matches!(event, VideoEvent::Frame(_));
                     if is_frame {
                         flow.in_flight.fetch_add(1, Ordering::AcqRel);
                     }
@@ -462,6 +477,17 @@ struct View {
 impl View {
     /// Each view sends on its own, so a large frame of one holds up no other.
     fn new(connection: &Connection) -> Self {
+        Self {
+            kbps: 0,
+            ceiling: MAX_BITRATE_KBPS,
+            flow: Arc::default(),
+            size: None,
+            sequence: 0,
+            frames: Self::sender(connection),
+        }
+    }
+
+    fn sender(connection: &Connection) -> mpsc::UnboundedSender<(VideoHeader, Vec<u8>, Arc<Flow>)> {
         let (frames, mut queue) = mpsc::unbounded_channel::<(VideoHeader, Vec<u8>, Arc<Flow>)>();
         let connection = connection.clone();
         tokio::spawn(async move {
@@ -482,14 +508,7 @@ impl View {
                 });
             }
         });
-        Self {
-            kbps: 0,
-            ceiling: MAX_BITRATE_KBPS,
-            flow: Arc::default(),
-            size: None,
-            sequence: 0,
-            frames,
-        }
+        frames
     }
 }
 
@@ -507,6 +526,8 @@ pub struct Desk {
     pub lock_at_end: bool,
     /// Switches this computer off later.
     pub timer: Timer,
+    /// Told when the controller's microphone is switched on or off.
+    pub on_mic: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 /// What somebody who only looks may ask for.
@@ -537,6 +558,65 @@ fn shows_presence(message: &Control) -> bool {
     )
 }
 
+/// Looks after the controller's microphone until the session ends. Apart from
+/// it, as the sound server may take its time and input must not wait.
+async fn switch_mic(
+    platform: Arc<dyn Platform>,
+    connection: Connection,
+    mut wishes: mpsc::UnboundedReceiver<bool>,
+    replies: mpsc::UnboundedSender<Control>,
+    tell: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+) {
+    let mut mic = None;
+    while let Some(mut on) = wishes.recv().await {
+        // Only the latest counts.
+        while let Ok(later) = wishes.try_recv() {
+            on = later;
+        }
+        let now = set_mic(&platform, &connection, &mut mic, on).await;
+        let on = now.unwrap_or_else(|message| {
+            let _ = replies.send(Control::Error { message });
+            false
+        });
+        if let Some(tell) = &tell {
+            tell(on);
+        }
+        let _ = replies.send(Control::Mic { on });
+    }
+    if mic.is_some() {
+        let _ = tokio::task::spawn_blocking(move || drop(mic)).await;
+        if let Some(tell) = &tell {
+            tell(false);
+        }
+    }
+}
+
+/// Switch the controller's microphone on or off; returns how it is now.
+async fn set_mic(
+    platform: &Arc<dyn Platform>,
+    connection: &Connection,
+    mic: &mut Option<HostMic>,
+    on: bool,
+) -> Result<bool, String> {
+    if let Some(old) = mic.take() {
+        // Removing the virtual device talks to the sound server.
+        let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+    }
+    if !on {
+        return Ok(false);
+    }
+    let platform = platform.clone();
+    let speaker = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || platform.start_mic()),
+    )
+    .await
+    .map_err(|_| "starting the microphone timed out".to_string())?
+    .map_err(|e| e.to_string())??;
+    *mic = Some(HostMic::start(connection.clone(), speaker)?);
+    Ok(true)
+}
+
 /// Serve a controller until either side ends the session.
 pub async fn run(
     link: Link,
@@ -552,6 +632,7 @@ pub async fn run(
         idle,
         lock_at_end,
         timer,
+        on_mic,
     } = desk;
     let mut plans = timer.subscribe();
     // Tell the controller what is planned already.
@@ -573,11 +654,12 @@ pub async fn run(
             listing.supports_hevc(),
             listing.supports_colour(),
             wake::own_addresses(),
+            listing.mic_support(),
         ))
     })
     .await
     .map_err(|e| e.to_string())?;
-    let (mut displays, hevc_available, colour_available, wake) = match displays {
+    let (mut displays, hevc_available, colour_available, wake, mic_support) = match displays {
         Ok(found) => found,
         Err(message) => {
             let notice = Control::Error {
@@ -601,6 +683,9 @@ pub async fn run(
         apps: rights.apps,
         colour: colour_available,
         watching: watch,
+        // Someone who only looks cannot use it, so it is not offered.
+        mic: mic_support.available && !watch,
+        mic_name: mic_support.name.clone(),
     };
     write_message(&mut control_tx, &listing).await?;
 
@@ -630,6 +715,15 @@ pub async fn run(
         .spawn(move || watch_modes(&*screen, &shown, &changes))
         .map_err(|e| e.to_string())?;
     let worker_connection = connection.clone();
+    // Never on by itself, and gone with the session.
+    let (mic_wishes, wishes) = mpsc::unbounded_channel();
+    let microphone = tokio::spawn(switch_mic(
+        platform.clone(),
+        connection.clone(),
+        wishes,
+        reply_tx.clone(),
+        on_mic,
+    ));
     let sound_twice = Arc::new(AtomicBool::new(false));
     let twice = sound_twice.clone();
     std::thread::Builder::new()
@@ -670,6 +764,7 @@ pub async fn run(
     let mut last_loss = None::<Instant>;
 
     let mut views: HashMap<u8, View> = HashMap::new();
+    let mic_allowed = mic_support.available && !watch;
     let mut adapt = tokio::time::interval(ADAPT_INTERVAL);
     let result = loop {
         tokio::select! {
@@ -682,7 +777,7 @@ pub async fn run(
                     active = Instant::now();
                 }
                 match message {
-                    Control::StartVideo { view, display, max_fps, max_bitrate_kbps, max_edge, hevc, colour } => {
+                    Control::StartVideo { view, display, max_fps, max_bitrate_kbps, max_edge, hevc, colour, halves } => {
                         let Some(target) = displays.iter().find(|d| d.id == display && view < MAX_VIEWS) else {
                             let notice = Control::Error { message: "unknown display".into() };
                             if let Err(e) = write_message(&mut control_tx, &notice).await {
@@ -698,7 +793,7 @@ pub async fn run(
                             height,
                             fps: max_fps.clamp(1, 240),
                             bitrate_kbps: ceiling,
-                            colour: colour && colour_available && fits_colour(target, (width, height)) && !(hevc && hevc_available),
+                            colour: colour && colour_available && fits_colour(target, (width, height), halves, ceiling),
                         };
                         let flow = Arc::new(Flow::default());
                         // Kept if it exists: its numbering goes on.
@@ -766,6 +861,9 @@ pub async fn run(
                     Control::SetAudio { on } => {
                         let _ = jobs.send(Job::Audio(on));
                     }
+                    Control::SetMic { on } => {
+                        let _ = mic_wishes.send(on && mic_allowed);
+                    }
                     Control::Ping { sent_us } => {
                         if let Err(e) = write_message(&mut control_tx, &Control::Pong { sent_us }).await {
                             break Err(e);
@@ -798,20 +896,24 @@ pub async fn run(
                         width: width as u16,
                         height: height as u16,
                         colour: false,
+                        half: 0,
                     };
                     target.sequence = target.sequence.wrapping_add(1);
+                    flow.newest.store(header.sequence, Ordering::Release);
                     if target.frames.send((header, data, flow)).is_err() {
                         break Err("the video stream closed".into());
                     }
                 }
-                Some(Output { view, flow, config, event: VideoEvent::Colour(frame) }) => {
+                Some(Output { view, flow, config, event: event @ (VideoEvent::Colour(_) | VideoEvent::ColourHalf(..)) }) => {
+                    let (half, frame) = match event {
+                        VideoEvent::ColourHalf(half, frame) => (half, frame),
+                        VideoEvent::Colour(frame) => (0, frame),
+                        _ => continue,
+                    };
                     let target = views
                         .get_mut(&view)
                         .filter(|t| Arc::ptr_eq(&flow, &t.flow) && t.sequence > 0);
-                    let Some(target) = target else {
-                        flow.in_flight.fetch_sub(1, Ordering::AcqRel);
-                        continue;
-                    };
+                    let Some(target) = target else { continue };
                     // Made right after the last picture sent, so it belongs to it.
                     let header = VideoHeader {
                         view,
@@ -822,10 +924,13 @@ pub async fn run(
                         width: config.width as u16,
                         height: config.height as u16,
                         colour: true,
+                        half,
                     };
-                    if target.frames.send((header, frame.data, flow)).is_err() {
-                        break Err("the video stream closed".into());
-                    }
+                    let connection = connection.clone();
+                    tokio::spawn(async move {
+                        let newest = || flow.newest.load(Ordering::Acquire) == header.sequence;
+                        let _ = send_colour(&connection, &header, &frame.data, newest).await;
+                    });
                 }
                 Some(Output { view, flow, event: VideoEvent::Size(width, height), .. }) => {
                     let target = views.get_mut(&view);
@@ -952,6 +1057,8 @@ pub async fn run(
     }
     reader.abort();
     transfers.abort();
+    drop(mic_wishes);
+    let _ = tokio::time::timeout(Duration::from_secs(10), microphone).await;
     connection.close(0u32.into(), b"session ended");
     // Dropping `jobs` ends the worker, which stops the capture and lifts any
     // key or button the controller still held.
@@ -972,6 +1079,20 @@ mod tests {
         bitrates: Arc<Mutex<Vec<u32>>>,
         denied: bool,
         locked: Arc<std::sync::atomic::AtomicBool>,
+        /// A virtual microphone is there: whether it is made, and what it heard.
+        heard: Option<Heard>,
+    }
+    type Heard = Arc<Mutex<(bool, Vec<i16>)>>;
+    struct Cable(Heard);
+    impl crate::remote::mic::Speaker for Cable {
+        fn play(&mut self, samples: &[i16]) {
+            self.0.lock().1.extend_from_slice(samples);
+        }
+    }
+    impl Drop for Cable {
+        fn drop(&mut self) {
+            self.0.lock().0 = false;
+        }
     }
     struct FakeVideo {
         sink: super::super::VideoSink,
@@ -1003,6 +1124,17 @@ mod tests {
         }
     }
     impl Platform for FakePlatform {
+        fn mic_support(&self) -> crate::remote::mic::Support {
+            crate::remote::mic::Support {
+                available: self.heard.is_some(),
+                name: "Fake Cable".into(),
+            }
+        }
+        fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
+            let heard = self.heard.clone().ok_or("no cable")?;
+            heard.lock().0 = true;
+            Ok(Box::new(Cable(heard)))
+        }
         fn size(&self, _display: u32) -> Option<Size> {
             Some([3840, 2160])
         }
@@ -1053,19 +1185,22 @@ mod tests {
         }
     }
 
-    /// A full HD screen that can send its colour. Notes what colour it was
-    /// asked for.
-    struct Tinted(Arc<Mutex<Vec<bool>>>);
+    /// A screen that can send its colour, as one picture or in halves
+    /// as its size asks. Notes what it was asked for.
+    struct Tinted(Arc<Mutex<Vec<(bool, Codec)>>>, (u32, u32));
     impl Platform for Tinted {
         fn supports_colour(&self) -> bool {
+            true
+        }
+        fn supports_hevc(&self) -> bool {
             true
         }
         fn displays(&self) -> Result<Vec<Display>, String> {
             Ok(vec![Display {
                 id: 7,
                 name: "Main".into(),
-                width: 1920,
-                height: 1080,
+                width: self.1 .0,
+                height: self.1 .1,
                 primary: true,
             }])
         }
@@ -1076,18 +1211,23 @@ mod tests {
             _gate: super::super::Gate,
             sink: super::super::VideoSink,
         ) -> Result<Box<dyn VideoStream>, String> {
-            self.0.lock().push(config.colour);
+            self.0.lock().push((config.colour, config.codec));
             sink(frame(true));
             sink(frame(false));
             if config.colour {
-                sink(VideoEvent::Colour(EncodedFrame {
+                let piece = |data| EncodedFrame {
                     codec: Codec::H264,
-                    data: vec![7; 50],
+                    data: vec![data; 50],
                     keyframe: true,
                     capture_us: 9,
-                }));
+                };
+                if super::super::colour::halved(config.width as usize, config.height as usize) {
+                    sink(VideoEvent::ColourHalf(1, piece(1)));
+                    sink(VideoEvent::ColourHalf(2, piece(2)));
+                } else {
+                    sink(VideoEvent::Colour(piece(7)));
+                }
             }
-            sink(frame(false));
             Ok(Box::new(FakeVideo {
                 sink,
                 bitrates: Arc::default(),
@@ -1100,46 +1240,101 @@ mod tests {
 
     #[tokio::test]
     async fn colour_names_the_picture_it_belongs_to_and_is_only_made_when_asked() {
-        let (mut controller, host, _endpoints) = connected_pair().await;
-        let asked = Arc::new(Mutex::new(vec![]));
-        tokio::spawn(run(
-            host,
-            Arc::new(Tinted(asked.clone())),
-            None,
-            Rights::default(),
-            Desk::default(),
-        ));
-        let listing: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
-            .await
-            .unwrap();
-        assert!(matches!(listing, Control::Displays { colour: true, .. }));
-        let start = |max_edge, colour| Control::StartVideo {
-            view: 0,
-            display: 7,
-            max_fps: 60,
-            max_bitrate_kbps: 20_000,
-            max_edge,
-            hevc: false,
+        struct Case {
+            screen: (u32, u32),
+            max_edge: u32,
+            kbps: u32,
+            hevc: bool,
+            colour: bool,
+            halves: bool,
+            // The colour pictures to come, by half.
+            made: &'static [u8],
+        }
+        let full_hd = (1920, 1080);
+        let case = |screen, hevc, colour, halves, made| Case {
+            screen,
+            max_edge: 0,
+            kbps: 20_000,
+            hevc,
             colour,
+            halves,
+            made,
         };
-        for (max_edge, colour, made) in [(0, true, true), (1280, true, false), (0, false, false)] {
-            let message = start(max_edge, colour);
+        let cases = [
+            case(full_hd, false, true, false, &[0]),
+            case(full_hd, false, false, false, &[]),
+            Case {
+                max_edge: 1280,
+                ..case(full_hd, false, true, false, &[])
+            },
+            // HEVC main pictures take the H.264 colour as well.
+            case(full_hd, true, true, false, &[0]),
+            // 4K only in halves, and only for a viewer that takes them.
+            case((3840, 2160), false, true, true, &[1, 2]),
+            case((3840, 2160), true, true, true, &[1, 2]),
+            case((3840, 2160), false, true, false, &[]),
+            case((2880, 1800), false, true, true, &[1, 2]),
+            // Nothing above 4K.
+            case((5120, 2880), false, true, true, &[]),
+            // A line that needs long for it.
+            Case {
+                kbps: 4_000,
+                ..case((3840, 2160), false, true, true, &[])
+            },
+        ];
+        for (n, case) in cases.iter().enumerate() {
+            let (mut controller, host, _endpoints) = connected_pair().await;
+            let asked = Arc::new(Mutex::new(vec![]));
+            tokio::spawn(run(
+                host,
+                Arc::new(Tinted(asked.clone(), case.screen)),
+                None,
+                Rights::default(),
+                Desk::default(),
+            ));
+            let listing: Control = read_message(&mut controller.control_rx, MAX_CONTROL_LEN)
+                .await
+                .unwrap();
+            assert!(matches!(listing, Control::Displays { colour: true, .. }));
+            let message = Control::StartVideo {
+                view: 0,
+                display: 7,
+                max_fps: 60,
+                max_bitrate_kbps: case.kbps,
+                max_edge: case.max_edge,
+                hevc: case.hevc,
+                colour: case.colour,
+                halves: case.halves,
+            };
             write_message(&mut controller.control_tx, &message)
                 .await
                 .unwrap();
             let mut seen = vec![];
-            while seen.len() < 3 + usize::from(made) {
+            while seen.len() < 2 + case.made.len() {
                 let frame = receive_frame(&controller.connection).await.unwrap();
                 seen.push(VideoHeader::decode(&frame).unwrap());
             }
-            let colours: Vec<_> = seen.iter().filter(|h| h.colour).collect();
-            assert_eq!(colours.len(), usize::from(made));
-            if let Some(tint) = colours.first() {
-                // After pictures 0 and 1, so it is of picture 1.
-                assert_eq!((tint.sequence, tint.keyframe), (1, true));
-                assert_eq!((tint.width, tint.height), (1920, 1080));
+            let mut colours: Vec<_> = seen.iter().filter(|h| h.colour).collect();
+            colours.sort_by_key(|h| h.half);
+            assert_eq!(
+                colours.iter().map(|h| h.half).collect::<Vec<_>>(),
+                case.made,
+                "case {n}"
+            );
+            // Both halves belong to the main picture that came before them,
+            // after pictures 0 and 1, so to picture 1.
+            for tint in &colours {
+                assert_eq!((tint.sequence, tint.keyframe), (1, true), "case {n}");
+                assert_eq!(
+                    (tint.width, tint.height),
+                    (case.screen.0 as u16, case.screen.1 as u16)
+                );
+                assert_eq!(tint.codec, Codec::H264);
             }
-            assert_eq!(asked.lock().last(), Some(&made));
+            assert_eq!(seen.iter().filter(|h| !h.colour).count(), 2);
+            let (made, codec) = *asked.lock().last().unwrap();
+            assert_eq!(made, !case.made.is_empty(), "case {n}");
+            assert_eq!(codec == Codec::Hevc, case.hevc, "case {n}");
         }
     }
 
@@ -1268,6 +1463,7 @@ mod tests {
             max_edge: 0,
             hevc: true,
             colour: false,
+            halves: false,
         };
         write_message(&mut controller.control_tx, &start)
             .await
@@ -1443,6 +1639,7 @@ mod tests {
             max_edge: 0,
             hevc: true,
             colour: false,
+            halves: false,
         };
         let key = Control::Key {
             code: "KeyV".into(),
@@ -1592,6 +1789,7 @@ mod tests {
             max_edge: 1920,
             hevc: true,
             colour: false,
+            halves: false,
         };
         write_message(&mut controller.control_tx, &start)
             .await
@@ -1676,6 +1874,7 @@ mod tests {
             max_edge,
             hevc: true,
             colour: false,
+            halves: false,
         };
         let aim = |view| Control::MouseMove {
             view,
@@ -1812,5 +2011,147 @@ mod tests {
         assert_eq!(fit(&display(3840, 2160), 1920), (1920, 1080));
         assert_eq!(fit(&display(1080, 1920), 1280), (720, 1280));
         assert_eq!(fit(&display(1367, 769), 0), (1366, 768));
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("it did not happen");
+    }
+
+    async fn listing(controller: &mut Link) -> (bool, String) {
+        let first = read_message(&mut controller.control_rx, MAX_CONTROL_LEN).await;
+        let Ok(Control::Displays { mic, mic_name, .. }) = first else {
+            panic!("{first:?}");
+        };
+        (mic, mic_name)
+    }
+
+    #[tokio::test]
+    async fn the_microphone_is_offered_off_by_itself_and_ends_with_the_session() {
+        let (mut controller, host, _endpoints) = connected_pair().await;
+        let heard = Arc::new(Mutex::new((false, Vec::new())));
+        let platform = Arc::new(FakePlatform {
+            heard: Some(heard.clone()),
+            ..Default::default()
+        });
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let log = told.clone();
+        let desk = Desk {
+            on_mic: Some(Arc::new(move |on| log.lock().push(on))),
+            ..Default::default()
+        };
+        let running = tokio::spawn(run(host, platform, None, Rights::default(), desk));
+        assert_eq!(listing(&mut controller).await, (true, "Fake Cable".into()));
+        // Nothing is played until it was asked for.
+        let mut packets = Packetizer::new().unwrap();
+        let loud = [3000i16; 480 * 8];
+        packets.push(&loud, false, |p| {
+            let _ = controller.connection.send_datagram(p.into());
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!heard.lock().0 && heard.lock().1.is_empty());
+
+        write_message(&mut controller.control_tx, &Control::SetMic { on: true })
+            .await
+            .unwrap();
+        loop {
+            let message = read_message(&mut controller.control_rx, MAX_CONTROL_LEN).await;
+            if matches!(message, Ok(Control::Mic { on: true })) {
+                break;
+            }
+        }
+        assert!(heard.lock().0);
+        let mut sequence = 0;
+        until(|| {
+            packets.push(&loud, false, |p| {
+                sequence += 1;
+                let _ = controller.connection.send_datagram(p.into());
+            });
+            !heard.lock().1.is_empty()
+        })
+        .await;
+        write_message(&mut controller.control_tx, &Control::SetMic { on: false })
+            .await
+            .unwrap();
+        loop {
+            let message = read_message(&mut controller.control_rx, MAX_CONTROL_LEN).await;
+            if matches!(message, Ok(Control::Mic { on: false })) {
+                break;
+            }
+        }
+        assert!(!heard.lock().0);
+        // Again, then the connection goes: it ends and the device is removed.
+        write_message(&mut controller.control_tx, &Control::SetMic { on: true })
+            .await
+            .unwrap();
+        until(|| heard.lock().0).await;
+        controller.connection.close(0u32.into(), b"");
+        running.await.unwrap().unwrap();
+        assert!(!heard.lock().0);
+        assert_eq!(*told.lock(), [true, false, true, false]);
+        assert!(sequence > 0);
+    }
+
+    #[tokio::test]
+    async fn somebody_who_only_watches_has_no_microphone() {
+        assert!(!harmless(&Control::SetMic { on: true }));
+        let (mut controller, host, _endpoints) = connected_pair().await;
+        let heard = Arc::new(Mutex::new((false, Vec::new())));
+        let platform = Arc::new(FakePlatform {
+            heard: Some(heard.clone()),
+            ..Default::default()
+        });
+        let desk = Desk {
+            watch: true,
+            ..Default::default()
+        };
+        let running = tokio::spawn(run(host, platform, None, Rights::default(), desk));
+        assert!(!listing(&mut controller).await.0);
+        for message in [Control::SetMic { on: true }, Control::Ping { sent_us: 1 }] {
+            write_message(&mut controller.control_tx, &message)
+                .await
+                .unwrap();
+        }
+        loop {
+            let message = read_message(&mut controller.control_rx, MAX_CONTROL_LEN).await;
+            match message {
+                Ok(Control::Pong { .. }) => break,
+                Ok(Control::Mic { .. }) => panic!("a watcher has a microphone"),
+                _ => {}
+            }
+        }
+        assert!(!heard.lock().0);
+        controller.connection.close(0u32.into(), b"");
+        running.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_cable_no_microphone() {
+        let (mut controller, host, _endpoints) = connected_pair().await;
+        let platform = Arc::new(FakePlatform::default());
+        let running = tokio::spawn(run(
+            host,
+            platform,
+            None,
+            Rights::default(),
+            Desk::default(),
+        ));
+        assert!(!listing(&mut controller).await.0);
+        write_message(&mut controller.control_tx, &Control::SetMic { on: true })
+            .await
+            .unwrap();
+        loop {
+            let message = read_message(&mut controller.control_rx, MAX_CONTROL_LEN).await;
+            if matches!(message, Ok(Control::Mic { on: false })) {
+                break;
+            }
+        }
+        controller.connection.close(0u32.into(), b"");
+        running.await.unwrap().unwrap();
     }
 }

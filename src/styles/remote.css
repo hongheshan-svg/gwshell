@@ -187,6 +187,9 @@
 .remote-toolbar button[aria-pressed='true'] {
   background: rgb(128 128 128 / 28%);
 }
+.remote-toolbar button.remote-mic-on {
+  color: #e5484d;
+}
 .remote-notice button {
   margin-left: 10px;
   border: 0;
@@ -502,6 +505,13 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.remote-visitor .remote-visitor-mic {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: #e5484d;
 }
 .remote-visitor button {
   display: flex;

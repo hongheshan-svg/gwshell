@@ -427,6 +427,7 @@ mod tests {
                     width: width as u16,
                     height: height as u16,
                     colour: false,
+                    half: 0,
                 };
                 let len = (VideoHeader::LEN + frame.data.len()) as u32;
                 file.extend_from_slice(&len.to_be_bytes());

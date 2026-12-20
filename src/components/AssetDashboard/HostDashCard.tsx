@@ -6,6 +6,7 @@ import type { MetricsSnapshot } from '../../types/serverMetrics';
 import { OsDistroIcon, ProtocolIcon } from '../Icons/BrandIcons';
 import { shortOsLabel } from '../../lib/osDistro';
 import './AssetDashboard.css';
+import { isMemberHost } from '../../lib/remoteDesktop/devices';
 
 interface Props {
   session: SessionConfig;
@@ -209,6 +210,7 @@ export const HostDashCard: React.FC<Props> = ({
     if (session.username && session.host) {
       return `${session.username}@${session.host}${session.port && session.port !== 22 ? `:${session.port}` : ''}`;
     }
+    if (isMemberHost(session.host)) return t('remote_devices_title');
     if (session.host) return session.host;
     switch (session.session_type) {
       case 'serial':

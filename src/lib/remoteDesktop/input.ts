@@ -35,6 +35,7 @@ export type RemoteMessage =
     }
   | { t: 'clear_strokes' }
   | { t: 'set_audio'; on: boolean }
+  | { t: 'set_mic'; on: boolean }
   | { t: 'ping'; sent_us: number }
   | {
       t: 'start_video';
@@ -46,6 +47,8 @@ export type RemoteMessage =
       hevc: boolean;
       /** Also send the full colour of pictures that hold still. */
       colour?: boolean;
+      /** The colour may come as two pictures, U and V, for large screens. */
+      halves?: boolean;
     };
 
 export const LOCAL_MAC = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac');

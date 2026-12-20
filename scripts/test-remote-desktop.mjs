@@ -40,6 +40,7 @@ assert.deepEqual(
   {
     codec: 'hevc',
     colour: false,
+    half: 0,
     keyframe: true,
     sequence: 7,
     captureUs: 2 ** 40,
@@ -385,9 +386,17 @@ const tint = parseFrame(tinted.buffer);
 assert.equal(tint.colour, true);
 assert.equal(tint.codec, 'h264');
 assert.deepEqual([tint.sequence, tint.width, tint.height], [41, 1920, 1080]);
+assert.equal(tint.half, 0, 'one picture holding both, as before');
+// Halves: bits 4 and 5 of the second byte, beside the view and keyframe bits.
+for (const half of [1, 2]) {
+  tintedView.setUint8(1, 1 | (3 << 1) | (half << 4));
+  const part = parseFrame(tinted.buffer);
+  assert.deepEqual([part.colour, part.half, part.keyframe], [true, half, true]);
+  assert.equal(part.sequence, 41);
+}
 assert.equal(parseFrame(new Uint8Array(30).fill(0x89).buffer), null, 'mark and unknown codec');
 
-const { ColourPairing, combine, matrixOf, BT709, BT601 } = loadTs(
+const { ColourPairing, TintAssembly, splitTint, combine, matrixOf, BT709, BT601 } = loadTs(
   'src/lib/remoteDesktop/colour.ts',
 );
 {
@@ -419,6 +428,36 @@ const { ColourPairing, combine, matrixOf, BT709, BT601 } = loadTs(
   assert.equal(pairing.ready(), true);
   pairing.reset();
   assert.equal(pairing.ready(), false);
+}
+{
+  // Two halves of one picture, in either order, and never of two pictures.
+  const part = (n) => ({ width: 4, height: 2, stride: 4, luma: new Uint8Array(8).fill(n) });
+  const assembly = new TintAssembly();
+  assert.equal(assembly.add(7, 1, part(1)), null, 'U alone');
+  const both = assembly.add(7, 2, part(2));
+  assert.deepEqual([both.u.luma[0], both.v.luma[0]], [1, 2]);
+  assert.equal(assembly.add(8, 2, part(2)), null, 'V first');
+  assert.equal(assembly.add(7, 1, part(1)), null, 'U of an older picture is dropped');
+  assert.equal(assembly.add(9, 1, part(1)), null, 'a newer picture replaces the half');
+  assert.equal(assembly.add(8, 2, part(2)), null, 'V of the older one is not the partner of 9');
+  assert.equal(assembly.add(9, 2, part(2)).v.luma[0], 2);
+  // Not mixed up when the halves of two pictures alternate.
+  assert.equal(assembly.add(10, 1, part(1)), null);
+  assert.equal(assembly.add(11, 2, part(2)), null);
+  assert.equal(assembly.add(11, 1, part(1)).u.luma[0], 1);
+  assert.equal(assembly.add(12, 3, part(3)), null, 'no such half');
+  // One picture of twice the height splits into U above V, rows with padding.
+  const whole = {
+    width: 3,
+    height: 4,
+    stride: 5,
+    luma: Uint8Array.from({ length: 20 }, (_, i) => i),
+  };
+  const { u, v } = splitTint(whole);
+  assert.deepEqual([u.height, v.height, u.stride, v.stride], [2, 2, 5, 5]);
+  assert.deepEqual([...u.luma], [...whole.luma.slice(0, 10)]);
+  assert.deepEqual([...v.luma], [...whole.luma.slice(10, 20)]);
+  assert.equal(assembly.add(2, 0, whole).v.luma[0], 10, 'whole pictures need no partner');
 }
 assert.equal(matrixOf('bt709'), BT709);
 assert.equal(matrixOf(undefined), BT709);
@@ -469,3 +508,47 @@ assert.equal(matrixOf('smpte170m'), BT601);
 console.log('remote colour tests passed');
 assert.equal(parsePrefs(null).trueColour, true, 'on unless switched off');
 assert.equal(parsePrefs('{"trueColour":false}').trueColour, false);
+
+// Confirming on this computer before a saved unlock password is used.
+{
+  const p = loadTs('src/lib/remoteDesktop/presence.ts');
+  assert.equal(p.presenceFailure('presence_cancelled'), 'cancelled');
+  assert.equal(p.presenceFailure('presence_unavailable'), 'unavailable');
+  assert.equal(p.presenceFailure('presence_timeout'), 'timeout');
+  assert.equal(p.presenceFailure('being_controlled'), 'controlled');
+  assert.equal(p.presenceFailure('something else'), null);
+
+  const ready = { first: true, saved: true, possible: true, idle: true };
+  assert.equal(p.mayUnlockAutomatically({ ...ready, confirmOn: false, inFront: false }), true);
+  assert.equal(p.mayUnlockAutomatically({ ...ready, confirmOn: true, inFront: true }), true);
+  // Background tab or unfocused window: no prompt out of nowhere.
+  assert.equal(p.mayUnlockAutomatically({ ...ready, confirmOn: true, inFront: false }), false);
+  // Only once: a cancelled prompt is not shown again by itself.
+  const again = { ...ready, first: false, confirmOn: true, inFront: true };
+  assert.equal(p.mayUnlockAutomatically(again), false);
+  assert.equal(
+    p.mayUnlockAutomatically({ ...ready, saved: false, confirmOn: true, inFront: true }),
+    false,
+  );
+}
+{
+  const { floatToPcm, canUseMic } = loadTs('src/lib/remoteDesktop/mic.ts');
+  // 16-bit little-endian, clipped instead of wrapping around.
+  const pcm = floatToPcm(Float32Array.from([0, 1, -1, 2, -2, 0.5]));
+  const read = new DataView(pcm.buffer);
+  const samples = Array.from({ length: 6 }, (_, i) => read.getInt16(i * 2, true));
+  assert.deepEqual(samples, [0, 32767, -32768, 32767, -32768, 16384]);
+  assert.equal(floatToPcm(new Float32Array(512)).length, 1024);
+  // Offered only when the host announced it, to someone who controls.
+  const ready = { mic: true, watching: false, viewOnly: false, status: 'connected' };
+  assert.equal(canUseMic(ready), true);
+  for (const change of [
+    { mic: false },
+    { watching: true },
+    { viewOnly: true },
+    { status: 'closed' },
+  ]) {
+    assert.equal(canUseMic({ ...ready, ...change }), false, JSON.stringify(change));
+  }
+}
+console.log('remote microphone tests passed');

@@ -24,6 +24,7 @@ import { NewAssetMenu } from '../Sidebar/NewAssetMenu';
 import { ProtocolIcon } from '../Icons/BrandIcons';
 import { AssetDashboard, EmptyStateCtas } from '../AssetDashboard/AssetDashboard';
 import { AssetImportExportMenu } from './AssetImportExportMenu';
+import { isMemberHost, MEMBER_GROUP } from '../../lib/remoteDesktop/devices';
 
 type SessionType = SessionConfig['session_type'];
 type TypeFilter = 'all' | SessionType;
@@ -117,6 +118,7 @@ export const AssetTable: React.FC = () => {
   };
 
   const hostInfo = (s: SessionConfig): string => {
+    if (isMemberHost(s.host)) return t('remote_devices_title');
     if (s.host) return s.port && s.port !== 22 ? `${s.host}:${s.port}` : s.host;
     switch (s.session_type) {
       case 'serial':
@@ -381,7 +383,9 @@ export const AssetTable: React.FC = () => {
                       {(groupedSessions.length > 1 || groupName) && (
                         <tr className="asset-group-row">
                           <td colSpan={colCount}>
-                            {groupName || t('dash_ungrouped')}
+                            {groupName === MEMBER_GROUP
+                              ? t('remote_devices_title')
+                              : groupName || t('dash_ungrouped')}
                             <span className="asset-group-count">{groupSessions.length}</span>
                           </td>
                         </tr>

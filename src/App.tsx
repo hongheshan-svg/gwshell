@@ -69,6 +69,11 @@ const RemotePowerPlan = lazy(() =>
 const RemoteVisitor = lazy(() =>
   import('./components/RemoteDesktop/RemoteVisitor').then((m) => ({ default: m.RemoteVisitor })),
 );
+const RemoteDevicesWatcher = lazy(() =>
+  import('./components/RemoteDesktop/RemoteDevicesWatcher').then((m) => ({
+    default: m.RemoteDevicesWatcher,
+  })),
+);
 const RemoteConsent = lazy(() =>
   import('./components/RemoteDesktop/RemoteConsent').then((m) => ({ default: m.RemoteConsent })),
 );
@@ -180,6 +185,7 @@ function App() {
       <Suspense fallback={null}>
         <RemoteVisitor />
         <RemotePowerPlan />
+        <RemoteDevicesWatcher />
       </Suspense>
       <div className="app-root">
         <TitleBar />

@@ -33,7 +33,7 @@
 | **Terminal**      | Geteilter Bildschirm            | 1×1, 1×2, 2×2, 2×3, 2×4 Layouts                                                                                  |
 | **Seriell**       | Serielle Portkonsole            | COM/ttyUSB Geräteverbindung                                                                                      |
 | **Remotedesktop** | Computer steuern                | Einen anderen Computer mit GWShell sehen und steuern, mit Ton, Zwischenablage, Dateien und mehreren Bildschirmen |
-| **Remotedesktop** | Steuerung erlauben              | Standardmäßig aus; dauerhaftes oder einmaliges Passwort; Windows, macOS und Linux mit X11 (nicht Wayland)        |
+| **Remotedesktop** | Steuerung erlauben              | Standardmäßig aus; dauerhaftes oder einmaliges Passwort; Windows, macOS und Linux (X11; Wayland experimentell)   |
 | **Remotedesktop** | Unbeaufsichtigter Zugriff       | Optionaler Windows-Dienst, der auch den Anmeldebildschirm erreicht                                               |
 | **AI**            | Anbieter-Verwaltung             | AI CLI-Anbieter konfigurieren und wechseln                                                                       |
 | **UI**            | Dunkles / Helles Design         | Automatische Systemerkennung                                                                                     |

@@ -757,6 +757,7 @@ mod service {
                 max_edge: 0,
                 hevc: false,
                 colour: false,
+                halves: false,
             };
             write_message(&mut session.control_tx, &start)
                 .await

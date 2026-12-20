@@ -4,15 +4,18 @@ use super::auth::AttemptLimiter;
 use super::awake::Awake;
 use super::bulk::{self, Conflict, Leftover, Listing, Rights, Task};
 use super::clipboard::{Clip, ClipboardSync};
+use super::devices_net::Devices;
 use super::host::session::Desk;
 use super::host::shared::Screens;
 use super::host::Notes;
-use super::link::{self, Link, LinkError, Wish};
+use super::link::{self, Arriving, Link, LinkError, Wish};
 use super::log::{self, Visit};
+use super::mic;
 use super::notes::{self, Board};
+use super::presence::{self, Presence};
 use super::protocol::{
-    read_message, write_message, Control, RejectReason, Secret, ALPN, MAX_CONTROL_LEN, MAX_VIEWS,
-    WAKE_ALPN,
+    read_message, write_message, Control, RejectReason, Secret, ALPN, DEVICES_ALPN,
+    MAX_CONTROL_LEN, MAX_VIEWS, MEMBER_ALPN, WAKE_ALPN,
 };
 use super::servers::Servers;
 use super::sound::{self, Incoming};
@@ -41,6 +44,9 @@ use tokio::sync::{mpsc, oneshot};
 const IDENTITY_KEY: &str = "remote_identity";
 const HOST_KEY: &str = "remote_host";
 const SERVERS_KEY: &str = "remote_servers";
+/// For connecting through relays only; its id is part of a device's record.
+const RELAY_KEY: &str = "remote_relay_identity";
+const DEVICES_KEY: &str = "remote_devices";
 const HOST_EVENT: &str = "remote-host-changed";
 const MIN_PASSWORD_LEN: usize = 8;
 /// Each gets the whole picture, which the connection here has to carry.
@@ -81,6 +87,10 @@ struct HostConfig {
     /// of them, only after the permanent password, so it is on from the start.
     #[serde(default = "yes")]
     wake_helper: bool,
+    /// Let the devices of "My devices" in without a password. They paired
+    /// on purpose, so it is on from the start.
+    #[serde(default = "yes")]
+    devices: bool,
 }
 
 fn yes() -> bool {
@@ -116,6 +126,8 @@ pub struct Visitor {
     pub files: bool,
     /// The app should lock itself.
     pub lock: bool,
+    /// Their microphone is played here, for programs to hear.
+    pub mic: bool,
 }
 
 /// Someone waiting for the user to let them in.
@@ -128,6 +140,21 @@ pub struct Request {
     pub watch: bool,
     /// Milliseconds left to answer.
     pub left: u64,
+    /// A computer asks to join "My devices", not to control this one.
+    pub join: bool,
+    /// One of the user's own devices, which needs no password.
+    pub member: bool,
+}
+
+type Teller = Arc<dyn Fn(Tell) + Send + Sync>;
+
+/// What the window is told about the user's devices.
+#[derive(Clone, Copy)]
+enum Tell {
+    /// A question to the user came or went: show the window.
+    Asked,
+    /// The pairing code is no longer good.
+    Pairing,
 }
 
 struct Asking {
@@ -188,6 +215,10 @@ impl HostConfig {
 /// of the asset, so no export or backup ever contains it.
 pub fn unlock_key(session_id: &str) -> String {
     format!("remote_unlock:{session_id}")
+}
+
+fn presence_enabled(db: &Database) -> bool {
+    matches!(db.load_app_setting_key(presence::SETTING_KEY), Ok(Some(v)) if v == "1")
 }
 
 /// How to stop a transfer.
@@ -259,6 +290,8 @@ struct HostRuntime {
     _awake: Option<Awake>,
     stay_open: bool,
     lock_app: bool,
+    /// Hosting runs; whether it also helps to wake others.
+    serving: Option<bool>,
     /// Where files for the controller go.
     offer: Option<mpsc::UnboundedSender<Vec<PathBuf>>>,
 }
@@ -276,6 +309,8 @@ pub struct RemoteManager {
     /// Requests to wake computers for others.
     wakes: wake_helper::Throttle,
     busy: Arc<AtomicBool>,
+    /// The controller's microphone is on, for the banner.
+    mic_on: Arc<AtomicBool>,
     visitors: Mutex<Visitors>,
     asking: Mutex<Option<Asking>>,
     asked: AtomicU64,
@@ -283,6 +318,15 @@ pub struct RemoteManager {
     transfers: Mutex<HashMap<String, mpsc::UnboundedSender<Stop>>>,
     /// What transfers that were paused or failed left behind.
     leftovers: Mutex<HashMap<String, Leftover>>,
+    /// The user's own computers, which trust each other.
+    pub devices: Arc<Devices>,
+    /// Accepts connections for `DEVICES_ALPN` while hosting is off.
+    door: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Not the app's handle itself: dropping one links the whole window
+    /// system into the tests, which cannot start with it on Windows.
+    tell: Mutex<Option<Teller>>,
+    pairing_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    syncer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// By id, with the session each belongs to.
     terminals: Mutex<HashMap<String, (String, mpsc::Sender<TerminalInput>)>>,
     windows: Mutex<Vec<ViewWindow>>,
@@ -291,6 +335,8 @@ pub struct RemoteManager {
     pub timer: Timer,
     /// What a controller has drawn on this computer's screens.
     pub notes: Arc<Board>,
+    /// Recent confirmations before a saved unlock password is used.
+    presence: presence::Gate,
 }
 
 /// Takes the frames of one view; false when it is gone.
@@ -314,6 +360,8 @@ struct Controller {
     connection: Connection,
     /// Listeners by their port on this computer.
     forwards: HashMap<u16, tokio::task::AbortHandle>,
+    /// Present while the microphone is on.
+    mic: Option<mic::Sender>,
 }
 
 impl Drop for Controller {
@@ -340,6 +388,7 @@ fn load_config(db: &Database) -> Result<HostConfig, String> {
         .unwrap_or(HostConfig {
             sync_clipboard: true,
             wake_helper: true,
+            devices: true,
             ..Default::default()
         });
     config.password = decrypt_secret(&config.password);
@@ -373,23 +422,30 @@ fn save_config(db: &Database, config: &HostConfig) -> Result<(), String> {
 
 /// The long-term identity. Without a keyring it lasts for this run only.
 fn load_identity(db: &Database) -> Result<SecretKey, String> {
+    load_key(db, IDENTITY_KEY).map(|(key, _)| key)
+}
+
+/// A key kept in the database, made on first use. Whether it is kept: without
+/// a keyring it lasts for this run only, and nobody can trust it for longer.
+fn load_key(db: &Database, name: &str) -> Result<(SecretKey, bool), String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let stored = db.load_app_setting_key(IDENTITY_KEY)?.unwrap_or_default();
+    let stored = db.load_app_setting_key(name)?.unwrap_or_default();
     let decoded = STANDARD
         .decode(decrypt_secret(&stored))
         .ok()
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
     if let Some(bytes) = decoded {
-        return Ok(SecretKey::from_bytes(&bytes));
+        return Ok((SecretKey::from_bytes(&bytes), true));
     }
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).map_err(|e| e.to_string())?;
     let sealed = encrypt_secret(&STANDARD.encode(bytes));
     // An existing value we cannot read may be readable again next run.
-    if stored.is_empty() && !sealed.is_empty() {
-        db.save_app_setting_key(IDENTITY_KEY, &sealed)?;
+    let kept = stored.is_empty() && !sealed.is_empty();
+    if kept {
+        db.save_app_setting_key(name, &sealed)?;
     }
-    Ok(SecretKey::from_bytes(&bytes))
+    Ok((SecretKey::from_bytes(&bytes), kept))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -417,6 +473,7 @@ fn describe(error: LinkError) -> String {
         LinkError::Rejected(RejectReason::TooManyAttempts) => "too_many_attempts".into(),
         LinkError::Rejected(RejectReason::Busy) => "busy".into(),
         LinkError::Rejected(RejectReason::Declined) => "declined".into(),
+        LinkError::Rejected(RejectReason::NotMember) => "not_member".into(),
         LinkError::HostUnverified => "host_unverified".into(),
         LinkError::Failed(detail) => detail,
     }
@@ -500,13 +557,22 @@ impl RemoteManager {
     }
 
     /// An endpoint that only knows relays. It has an identity of its own, as
-    /// a relay serves each identity once.
-    async fn relay_endpoint(&self, servers: &Servers) -> Result<Endpoint, String> {
+    /// a relay serves each identity once. The identity lasts, so that the
+    /// devices of "My devices" can know it.
+    async fn relay_endpoint(
+        &self,
+        state: &Arc<AppState>,
+        servers: &Servers,
+    ) -> Result<Endpoint, String> {
         let mut slot = self.relay_only.lock().await;
         if let Some(open) = slot.as_ref().filter(|e| !e.is_closed()) {
             return Ok(open.clone());
         }
-        let builder = servers.endpoint()?.clear_ip_transports();
+        let (identity, _) = blocking(state, |db| load_key(db, RELAY_KEY)).await?;
+        let builder = servers
+            .endpoint()?
+            .clear_ip_transports()
+            .secret_key(identity);
         let endpoint = tokio::time::timeout(Duration::from_secs(15), builder.bind())
             .await
             .map_err(|_| "starting the remote network timed out".to_string())?
@@ -711,15 +777,24 @@ impl RemoteManager {
             // Whoever planned it has no say here any more.
             self.timer.cancel();
         }
-        if enabled && !unattended {
-            self.start_host(state, app).await?;
-        }
-        Ok(())
+        let started = if enabled && !unattended {
+            self.start_host(state, app).await
+        } else {
+            Ok(())
+        };
+        // The devices may still need the door, with hosting on or off.
+        self.refresh_door(state).await;
+        started
     }
 
     /// Resume hosting after a restart if the user had left it on.
     pub async fn resume_host(self: &Arc<Self>, state: &Arc<AppState>, app: &AppHandle) {
         let _change = self.host_change.lock().await;
+        let _ = blocking(state, |db| {
+            super::dim_setting::on_start(db);
+            Ok(())
+        })
+        .await;
         // Read without creating anything for users who never touch this.
         let saved = blocking(state, |db| db.load_app_setting_key(HOST_KEY)).await;
         let enabled = saved
@@ -737,6 +812,8 @@ impl RemoteManager {
                 self.host.lock().error = Some(error);
             }
         }
+        // Without a group of devices this makes no traffic at all.
+        self.devices_start(state, app).await;
     }
 
     /// Replace the one-time password.
@@ -768,6 +845,8 @@ impl RemoteManager {
         let mut asking = self.asking.lock();
         // It may be meant for someone who is gone by now.
         if let Some(current) = asking.take_if(|a| a.request.id == id) {
+            // Whoever controls this computer must not let others join.
+            let accept = accept && !(current.request.join && self.controlled());
             let _ = current.answer.send(accept);
         }
     }
@@ -796,6 +875,7 @@ impl RemoteManager {
         runtime.error = None;
         runtime._awake = None;
         runtime.stay_open = false;
+        runtime.serving = None;
         runtime.record = None;
     }
 
@@ -805,6 +885,8 @@ impl RemoteManager {
         app: &AppHandle,
     ) -> Result<(), String> {
         let config = blocking(state, load_config).await?;
+        #[cfg(target_os = "linux")]
+        host::wayland::keep_token_in(state.clone());
         let (endpoint, servers) = self.endpoint(state).await?;
         let drawn_on = app.clone();
         let (app, manager) = (app.clone(), self.clone());
@@ -872,6 +954,8 @@ impl RemoteManager {
             lock_at_end: setup.lock_at_end,
             // The service takes no settings of this kind.
             wake_helper: false,
+            // It cannot know the list: it asks for the password.
+            devices: false,
         };
         let manager = Arc::downgrade(self);
         let notify = Arc::new(move || {
@@ -897,11 +981,12 @@ impl RemoteManager {
     ) -> Result<(), String> {
         host::platform()?;
         let keep_awake = config.keep_awake;
-        let mut alpns = vec![ALPN.to_vec()];
-        if config.wake_helper {
-            alpns.push(WAKE_ALPN.to_vec());
+        self.host.lock().serving = Some(config.wake_helper);
+        // This acceptor takes over from the one that served only the devices.
+        if let Some(door) = self.door.lock().take() {
+            door.abort();
         }
-        endpoint.set_alpns(alpns);
+        endpoint.set_alpns(self.wanted_alpns());
 
         let announcer = {
             let (manager, notify) = (self.clone(), notify.clone());
@@ -947,6 +1032,28 @@ impl RemoteManager {
                             return;
                         };
                         let name = device_name();
+                        if connection.alpn() == DEVICES_ALPN {
+                            // Pairing and syncing: never near a session either.
+                            manager.serve_devices(&endpoint, connection).await;
+                            drop(slot);
+                            return;
+                        }
+                        if connection.alpn() == MEMBER_ALPN {
+                            // Only the devices of the list, and only as the
+                            // host allows it: one-time codes only means no.
+                            let allowed = config.accepts(false);
+                            let link = link::accept_member(
+                                connection,
+                                |id| allowed && manager.devices.may_open_session(id),
+                                &name,
+                            )
+                            .await;
+                            drop(slot);
+                            if let Ok(link) = link {
+                                manager.serve(link, &config, &notify, notes).await;
+                            }
+                            return;
+                        }
                         if connection.alpn() == WAKE_ALPN {
                             // Not a session: it never gets near one.
                             let _ = wake_helper::serve(
@@ -1033,6 +1140,7 @@ impl RemoteManager {
             watchers,
             files: runtime.offer.is_some(),
             lock: runtime.lock_app,
+            mic: self.mic_on.load(Ordering::Acquire),
         })
     }
 
@@ -1096,6 +1204,8 @@ impl RemoteManager {
                 temporary: link.temporary,
                 watch: link.wish.watch,
                 left: 0,
+                join: false,
+                member: link.member,
             },
             until,
             answer,
@@ -1238,6 +1348,12 @@ impl RemoteManager {
         let name = displayable(&link.peer_name);
         let leaves = self.visit(&link);
         self.host.lock().controller = Some((name, connection.clone()));
+        // Nobody shows a pairing code to someone who controls this computer.
+        self.devices.cancel_pairing();
+        // Removed while the session began: the removal has been seen by now.
+        if link.member && !self.devices.may_open_session(&connection.remote_id()) {
+            connection.close(0u32.into(), b"removed");
+        }
         // Files and terminals leave no trace on the screen, which is too much
         // for someone who was only let in this once.
         let rights = Rights {
@@ -1262,6 +1378,13 @@ impl RemoteManager {
             timer: self.timer.clone(),
             idle: (config.idle_minutes > 0)
                 .then(|| Duration::from_secs(u64::from(config.idle_minutes) * 60)),
+            on_mic: Some({
+                let (flag, notify) = (self.mic_on.clone(), notify.clone());
+                Arc::new(move |on| {
+                    flag.store(on, Ordering::Release);
+                    notify();
+                })
+            }),
         };
         if let Ok(platform) = host::platform() {
             let platform = self.screens.open(platform, true);
@@ -1278,6 +1401,7 @@ impl RemoteManager {
         runtime.controller = None;
         runtime.offer = None;
         drop(runtime);
+        self.mic_on.store(false, Ordering::Release);
         self.busy.store(false, Ordering::Release);
         notify();
     }
@@ -1296,24 +1420,34 @@ impl RemoteManager {
         on_frame: impl Fn(Vec<u8>) -> bool + Send + Sync + 'static,
         on_end: impl FnOnce(Ending) + Send + 'static,
     ) -> Result<String, String> {
-        let code = rendezvous::normalize_code(code)?;
+        let member = code.strip_prefix(super::member_sessions::PREFIX);
+        let code = match member {
+            Some(_) => String::new(),
+            None => rendezvous::normalize_code(code)?,
+        };
+        let member = member.map(str::to_string);
         let (mut endpoint, servers) = self.endpoint(state).await?;
         if how.relay_only {
-            endpoint = self.relay_endpoint(&servers).await?;
+            endpoint = self.relay_endpoint(state, &servers).await?;
         }
         let name = device_name();
         let wish = Wish {
             take_over: how.take_over,
             watch: how.watch,
         };
-        let connection = link::keep_trying(|| async {
-            let host = rendezvous::resolve(&servers, &code).await?;
-            link::dial(&endpoint, host.into()).await.map_err(describe)
-        })
-        .await?;
-        let link = link::introduce(&endpoint, connection, password, &name, wish)
-            .await
-            .map_err(describe)?;
+        let link = match member {
+            Some(member) => self.connect_member(&endpoint, &member, &name, wish).await?,
+            None => {
+                let connection = link::keep_trying(|| async {
+                    let host = rendezvous::resolve(&servers, &code).await?;
+                    link::dial(&endpoint, host.into()).await.map_err(describe)
+                })
+                .await?;
+                link::introduce(&endpoint, connection, password, &name, wish)
+                    .await
+                    .map_err(describe)?
+            }
+        };
         let Link {
             connection,
             mut control_tx,
@@ -1332,6 +1466,7 @@ impl RemoteManager {
                 views: views.clone(),
                 connection: connection.clone(),
                 forwards: HashMap::new(),
+                mic: None,
             },
         );
         if let Some(previous) = previous {
@@ -1431,8 +1566,25 @@ impl RemoteManager {
         let frames = connection.clone();
         let manager = self.clone();
         tokio::spawn(async move {
-            while let Ok(frame) = link::receive_frame(&frames).await {
-                let view = frame[1] >> 1;
+            while let Ok((view, arriving)) = link::next_frame(&frames).await {
+                let frame = match arriving {
+                    Arriving::Picture(frame) => frame,
+                    Arriving::Colour(colour) => {
+                        let (on_frame, views) = (on_frame.clone(), views.clone());
+                        tokio::spawn(async move {
+                            let Some(frame) = colour.await else { return };
+                            if view == 0 {
+                                on_frame(frame);
+                                return;
+                            }
+                            let sink = views.lock().get(&view).map(|(_, sink)| sink.clone());
+                            if let Some(sink) = sink {
+                                sink(frame);
+                            }
+                        });
+                        continue;
+                    }
+                };
                 if view == 0 {
                     if !on_frame(frame) {
                         break;
@@ -1475,13 +1627,27 @@ impl RemoteManager {
     }
 
     pub fn send(&self, id: &str, message: Control) -> Result<(), String> {
-        self.controllers
-            .lock()
-            .get(id)
-            .ok_or("not connected")?
+        let mut controllers = self.controllers.lock();
+        let controller = controllers.get_mut(id).ok_or("not connected")?;
+        if let Control::SetMic { on } = &message {
+            // Each time from the start, with new numbers.
+            controller.mic = if *on { Some(mic::Sender::new()?) } else { None };
+        }
+        controller
             .outgoing
             .send(message)
             .map_err(|_| "not connected".to_string())
+    }
+
+    /// Microphone sound as 16-bit mono samples at 48 kHz, for the host. Only
+    /// goes out between `SetMic` on and off.
+    pub fn send_mic(&self, id: &str, samples: &[u8]) -> Result<(), String> {
+        let mut controllers = self.controllers.lock();
+        let controller = controllers.get_mut(id).ok_or("not connected")?;
+        if let Some(sender) = controller.mic.as_mut() {
+            sender.push(&controller.connection, samples, Instant::now());
+        }
+        Ok(())
     }
 
     /// Make room for another picture next to the main one, shown in the window
@@ -1553,6 +1719,30 @@ impl RemoteManager {
             Some(password) => password,
             None => {
                 let key = unlock_key(&session_id);
+                let (has_saved, confirm, english) = blocking(state, move |db| {
+                    let has = db.load_app_setting_key(&key)?.is_some();
+                    Ok((has, presence_enabled(db), crate::tray::english(db)))
+                })
+                .await?;
+                if !has_saved {
+                    return Ok(false);
+                }
+                // Before the password is even read, so it stays sealed.
+                let guarded = self.guarded().await;
+                let reason = if english {
+                    "unlock a remote computer with its saved password"
+                } else {
+                    "用保存的密码解锁远程电脑"
+                };
+                let target = session_id.as_str();
+                self.presence
+                    .allow_saved(&presence::System, confirm, guarded, target, reason)
+                    .await?;
+                // Somebody may have connected while the prompt was open.
+                if confirm && self.guarded().await {
+                    return Err("being_controlled".into());
+                }
+                let key = unlock_key(&session_id);
                 let saved = blocking(state, move |db| {
                     Ok(db.load_app_setting_key(&key)?.map(|p| decrypt_secret(&p)))
                 });
@@ -1576,6 +1766,45 @@ impl RemoteManager {
             .await?;
         }
         Ok(true)
+    }
+
+    /// What this computer can confirm with, and whether the check is on.
+    pub async fn presence_info(
+        &self,
+        state: &Arc<AppState>,
+    ) -> Result<(Option<&'static str>, bool), String> {
+        let enabled = blocking(state, |db| Ok(presence_enabled(db)));
+        let kind = tokio::task::spawn_blocking(|| presence::System.kind().map(|k| k.code()));
+        let kind = kind.await.map_err(|e| e.to_string())?;
+        Ok((kind, enabled.await?))
+    }
+
+    /// Turn the check on or off. Off needs the confirmation itself.
+    pub async fn set_presence(&self, state: &Arc<AppState>, wanted: bool) -> Result<(), String> {
+        let (current, english) = blocking(state, |db| {
+            Ok((presence_enabled(db), crate::tray::english(db)))
+        })
+        .await?;
+        let reason = if english {
+            "turn off the confirmation before unlocking"
+        } else {
+            "关闭解锁前的确认"
+        };
+        let guarded = self.guarded().await;
+        self.presence
+            .allow_change(&presence::System, current, wanted, guarded, reason)
+            .await?;
+        if self.guarded().await {
+            return Err("being_controlled".into());
+        }
+        blocking(state, move |db| {
+            if wanted {
+                db.save_app_setting_key(presence::SETTING_KEY, "1")
+            } else {
+                db.delete_app_setting_key(presence::SETTING_KEY)
+            }
+        })
+        .await
     }
 
     fn connection(&self, id: &str) -> Result<Connection, String> {
@@ -1871,6 +2100,7 @@ mod tests {
             views: Arc::default(),
             connection: controller.connection.clone(),
             forwards: HashMap::new(),
+            mic: None,
         };
         manager.controllers.lock().insert("tab".into(), entry);
         for label in ["a", "b"] {
@@ -1981,6 +2211,7 @@ mod tests {
             max_edge,
             hevc: false,
             colour: false,
+            halves: false,
         };
         let dump = |name: &str, data: &[u8]| {
             if let Some(dir) = std::env::var_os("GWSHELL_DUMP") {
@@ -2127,3 +2358,7 @@ mod tests {
         assert!(!stored.contains(&config.password));
     }
 }
+
+#[path = "manager_devices.rs"]
+mod devices_api;
+pub use devices_api::{DevicesView, PairingView};

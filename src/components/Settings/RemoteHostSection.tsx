@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { TranslationKeys } from '../../i18n';
+import { RemoteDimRow } from './RemoteDimRow';
 import { RemoteLog } from './RemoteLog';
 import { Row, SectionTitle, Sel, Toggle } from './SettingsControls';
 
@@ -406,6 +407,7 @@ export const RemoteHostSection: React.FC = () => {
           {option('allow_shell', 'remote_host_shell', 'remote_host_shell_desc')}
           {option('keep_awake', 'remote_host_awake', 'remote_host_awake_desc')}
           {option('lock_at_end', 'remote_host_lock_at_end', 'remote_host_lock_at_end_desc')}
+          <RemoteDimRow />
           {!status.unattended &&
             option('wake_helper', 'remote_host_wake_helper', 'remote_host_wake_helper_desc')}
           {!status.unattended && (

@@ -3,6 +3,7 @@
 use super::input::{DisplayArea, Injector};
 use super::resolution::{self, Resizer};
 use super::software::{self, Controls, Grabber, Picture};
+use super::stills::Stills;
 use super::windows_desktop::follow;
 use super::windows_encoder::{self, Encoder, Source};
 use super::windows_sas;
@@ -131,7 +132,7 @@ impl Grabber for DxgiGrabber {
 fn open_encoder(
     duplication: &DxgiDuplicationApi,
     config: EncoderConfig,
-    sink: &VideoSink,
+    stills: &Arc<Stills>,
 ) -> Result<Encoder, String> {
     let desc = duplication.duplication_desc();
     // The mode is the upright desktop; the image comes as the panel scans it.
@@ -145,9 +146,9 @@ fn open_encoder(
         height,
         quarter_turns,
     };
-    let events = sink.clone();
+    let events = stills.clone();
     Encoder::new(duplication.device(), source, config, move |frame| {
-        events(match frame {
+        events.emit(match frame {
             Ok(frame) => VideoEvent::Frame(frame),
             Err(error) => VideoEvent::Stopped(error),
         });
@@ -161,7 +162,7 @@ fn run_hardware(
     config: EncoderConfig,
     controls: &Controls,
     gate: &Gate,
-    sink: &VideoSink,
+    stills: &Arc<Stills>,
 ) -> Result<(), String> {
     let interval = Duration::from_secs_f64(1.0 / f64::from(config.fps.max(1)));
     let started = Instant::now();
@@ -169,7 +170,7 @@ fn run_hardware(
     while !controls.stopped() {
         let reopen = || {
             let duplication = DxgiGrabber::open(id)?;
-            let encoder = open_encoder(&duplication, config, sink)?;
+            let encoder = open_encoder(&duplication, config, stills)?;
             Ok::<_, String>((duplication, encoder))
         };
         let Some((mut duplication, mut encoder)) = current.take().or_else(|| reopen().ok()) else {
@@ -180,6 +181,8 @@ fn run_hardware(
         // A new encoder starts over, so its first picture must be a keyframe.
         controls.set_keyframe_due(true);
         let (mut loaded, mut pending) = (false, false);
+        // Colour only comes from pictures in the format the main one is.
+        let mut sdr = true;
         let mut next = Instant::now();
         while !controls.stopped() {
             // Wake early for a picture that is only waiting for its turn.
@@ -192,7 +195,9 @@ fn run_hardware(
                 Ok(frame) => {
                     // Pointer-only updates leave the desktop image untouched.
                     if frame.frame_info().LastPresentTime != 0 {
+                        sdr = windows_encoder::is_bgra8(frame.texture());
                         encoder.load(frame.texture());
+                        stills.changed();
                         (loaded, pending) = (true, true);
                     }
                 }
@@ -202,6 +207,10 @@ fn run_hardware(
             }
             let keyframe = controls.keyframe_due();
             let now = Instant::now();
+            // Held still: the colour of the picture the encoder last had.
+            if loaded && sdr && !pending && !keyframe && stills.ready() {
+                stills.offer(|| encoder.still().ok());
+            }
             if !loaded || !(pending || keyframe) || now < next || !encoder.ready() {
                 continue;
             }
@@ -213,12 +222,14 @@ fn run_hardware(
             next = (next + interval).max(now);
             if let Some(bitrate) = controls.take_bitrate() {
                 encoder.set_bitrate(bitrate);
+                stills.set_bitrate(bitrate);
             }
             if keyframe {
                 controls.set_keyframe_due(false);
             }
             pending = false;
             encoder.encode(started.elapsed().as_micros() as u64, keyframe)?;
+            stills.encoded();
         }
     }
     Ok(())
@@ -520,7 +531,11 @@ impl Platform for WindowsPlatform {
     }
 
     fn privacy_screen(&self) -> Result<Box<dyn Send>, String> {
-        Ok(Box::new(Curtain::start()?))
+        // Dropped first: the cover still hides the picture meanwhile.
+        let dim = super::dimming::enabled()
+            .then(super::windows_dim::dim)
+            .flatten();
+        Ok(Box::new((dim, Curtain::start()?)))
     }
 
     fn cursor(&self) -> Option<Cursor> {
@@ -574,6 +589,10 @@ impl Platform for WindowsPlatform {
         unsafe { LockWorkStation() }.map_err(|e| e.to_string())
     }
 
+    fn supports_colour(&self) -> bool {
+        true
+    }
+
     fn supports_hevc(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(windows_encoder::supports_hevc)
@@ -616,12 +635,13 @@ impl Platform for WindowsPlatform {
         sink: VideoSink,
     ) -> Result<Box<dyn VideoStream>, String> {
         let events = sink.clone();
+        let stills = Arc::new(Stills::new(config, gate.clone(), sink.clone()));
         let stream = software::spawn(sink, move |controls| {
             let duplication = DxgiGrabber::open(display)?;
-            match open_encoder(&duplication, config, &events) {
+            match open_encoder(&duplication, config, &stills) {
                 Ok(encoder) => {
                     let first = (duplication, encoder);
-                    run_hardware(display, first, config, controls, &gate, &events)
+                    run_hardware(display, first, config, controls, &gate, &stills)
                 }
                 // No encoder on the card driving this display.
                 Err(_) => {
@@ -646,6 +666,14 @@ impl Platform for WindowsPlatform {
 
     fn start_audio(&self, sink: AudioSink) -> Result<AudioStream, String> {
         Ok(Box::new(Loopback::start(sink)?))
+    }
+
+    fn mic_support(&self) -> crate::remote::mic::Support {
+        super::mic_windows::support()
+    }
+
+    fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
+        Ok(Box::new(super::mic_windows::CableMic::start()?))
     }
 }
 

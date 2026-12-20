@@ -34,6 +34,15 @@ pub const ALPN: &[u8] = b"gwshell/remote/1";
 /// that a host without it refuses before it starts or disturbs any session.
 pub const WAKE_ALPN: &[u8] = b"gwshell/wake/1";
 
+/// A session between two computers of one user, without a password: the
+/// host lets in the endpoint ids of its devices list. A protocol of its own,
+/// so that no password login can end up here and no empty password is ever
+/// involved.
+pub const MEMBER_ALPN: &[u8] = b"gwshell/member/1";
+
+/// Pairing computers and keeping their lists in step (`devices_net`).
+pub const DEVICES_ALPN: &[u8] = b"gwshell/devices/1";
+
 /// Before authentication a peer is a stranger: give it no room to allocate.
 pub const MAX_HANDSHAKE_LEN: usize = 4 * 1024;
 /// Large enough for a clipboard image.
@@ -54,6 +63,15 @@ pub enum Handshake {
         #[serde(default)]
         take_over: bool,
         /// Only look, next to whoever controls the host.
+        #[serde(default)]
+        watch: bool,
+    },
+    /// Controller to host on `MEMBER_ALPN`: nothing is proven here, the
+    /// connection's endpoint ids are what counts.
+    Member {
+        device_name: String,
+        #[serde(default)]
+        take_over: bool,
         #[serde(default)]
         watch: bool,
     },
@@ -82,6 +100,8 @@ pub enum RejectReason {
     TooManyAttempts,
     Busy,
     Declined,
+    /// On `MEMBER_ALPN`: this device is not in the host's list.
+    NotMember,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +185,10 @@ pub enum Control {
         /// still. Only asked for after the host announced it.
         #[serde(default)]
         colour: bool,
+        /// The colour may come in two halves, U and V of the size of the
+        /// screen each, where one picture of twice the height is too large.
+        #[serde(default)]
+        halves: bool,
     },
     StopVideo {
         view: u8,
@@ -182,6 +206,11 @@ pub enum Control {
     },
     ClearStrokes,
     SetAudio {
+        on: bool,
+    },
+    /// Let programs on the host hear the controller's microphone, which then
+    /// travels as datagrams. Only asked for after the host announced `mic`.
+    SetMic {
         on: bool,
     },
     /// Position as a fraction of the display, so scaling never matters.
@@ -287,6 +316,17 @@ pub enum Control {
         /// This session can only look.
         #[serde(default)]
         watching: bool,
+        /// A virtual microphone is there to play the controller's into.
+        #[serde(default)]
+        mic: bool,
+        /// What programs there pick as their microphone, when `mic` is set.
+        #[serde(default)]
+        mic_name: String,
+    },
+    /// Whether the controller's microphone is played on the host now. The
+    /// host ends it without being asked too, and says so with this.
+    Mic {
+        on: bool,
     },
     Error {
         message: String,
@@ -400,6 +440,10 @@ pub struct VideoHeader {
     /// The colour of the picture with this `sequence`, not a picture of its
     /// own: its luma holds U on top of V, so it is twice as high as `height`.
     pub colour: bool,
+    /// Of a colour picture: 0 if it holds U and V (twice as high as `height`),
+    /// 1 if only U, 2 if only V, each as high as the screen. Both halves of
+    /// one `sequence` are needed.
+    pub half: u8,
 }
 
 /// Pictures shown at the same time. Each takes a capture and an encoder.
@@ -408,6 +452,9 @@ pub const MAX_VIEWS: u8 = 8;
 /// Top bit of the first byte: an older viewer would not know the codec, but
 /// it never asks for these.
 const COLOUR_MARK: u8 = 0x80;
+/// Bits 4 and 5 of the second byte, only set for halves of a colour picture
+/// that an older viewer never asks for.
+const HALF_SHIFT: u8 = 4;
 
 impl VideoHeader {
     pub const LEN: usize = 18;
@@ -415,7 +462,7 @@ impl VideoHeader {
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut out = [0; Self::LEN];
         out[0] = self.codec as u8 | (self.colour as u8) << 7;
-        out[1] = self.keyframe as u8 | self.view << 1;
+        out[1] = self.keyframe as u8 | (self.view << 1) | ((self.half & 3) << HALF_SHIFT);
         out[2..6].copy_from_slice(&self.sequence.to_be_bytes());
         out[6..14].copy_from_slice(&self.capture_us.to_be_bytes());
         out[14..16].copy_from_slice(&self.width.to_be_bytes());
@@ -429,7 +476,8 @@ impl VideoHeader {
             .and_then(|b| b.try_into().ok())
             .ok_or("video header truncated")?;
         Ok(Self {
-            view: b[1] >> 1,
+            view: (b[1] >> 1) & (MAX_VIEWS - 1),
+            half: (b[1] >> HALF_SHIFT) & 3,
             colour: b[0] & COLOUR_MARK != 0,
             codec: match b[0] & !COLOUR_MARK {
                 1 => Codec::H264,
@@ -483,6 +531,7 @@ mod tests {
             width: 3840,
             height: 2160,
             colour: false,
+            half: 0,
         };
         assert_eq!(VideoHeader::decode(&header.encode()).unwrap(), header);
         let colour = VideoHeader {
@@ -493,6 +542,14 @@ mod tests {
         let bytes = colour.encode();
         assert_eq!(bytes[0], 0x82, "HEVC with the colour mark");
         assert_eq!(VideoHeader::decode(&bytes).unwrap(), colour);
+        // Halves keep their view, and the main picture's bytes are as before.
+        for half in 1..=2 {
+            let part = VideoHeader { half, ..colour };
+            let bytes = part.encode();
+            assert_eq!(bytes[1], 1 | (MAX_VIEWS - 1) << 1 | half << 4);
+            assert_eq!(VideoHeader::decode(&bytes).unwrap(), part);
+        }
+        assert_eq!(header.encode()[1], 1 | (MAX_VIEWS - 1) << 1);
     }
 
     #[test]

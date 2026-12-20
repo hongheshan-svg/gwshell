@@ -1,8 +1,9 @@
 // "True colour" for still pictures. The main picture is ordinary 4:2:0, so its
 // colour is a quarter of the screen's. The host then sends a second 4:2:0
 // picture twice as high whose luma holds U on top of V at full size
-// (`squeeze` in host/colour.rs). Luma comes from the main picture, chroma
-// from this one, combined in a WebGL2 shader.
+// (`squeeze` in host/colour.rs), or, for large screens, two pictures of the
+// size of the screen, one for U and one for V. Luma comes from the main
+// picture, chroma from these, combined in a WebGL2 shader.
 
 /** Which main picture the colour that arrived belongs to, and whether to use it. */
 export class ColourPairing {
@@ -44,6 +45,71 @@ export class ColourPairing {
   }
 }
 
+/** The colour of one main picture as U and V, each at the size of the screen. */
+export interface Chroma {
+  u: Tint;
+  v: Tint;
+}
+
+/** One picture of twice the height as two. */
+export function splitTint(whole: Tint): Chroma {
+  const height = whole.height / 2;
+  const size = whole.stride * height;
+  const part = (luma: Uint8Array): Tint => ({ ...whole, height, luma });
+  return { u: part(whole.luma.subarray(0, size)), v: part(whole.luma.subarray(size, size * 2)) };
+}
+
+/**
+ * Collects what the tint decoder hands back: a picture with both, or the two
+ * halves, which may come in either order. Only the halves of one main picture
+ * are ever combined.
+ */
+export class TintAssembly {
+  private sequence: number | null = null;
+  private parts: [Tint | null, Tint | null] = [null, null];
+
+  /** The chroma of `sequence`, once all of it is here. */
+  add(sequence: number, half: number, tint: Tint): Chroma | null {
+    if (half === 0) {
+      this.clear();
+      return splitTint(tint);
+    }
+    if (half !== 1 && half !== 2) return null;
+    if (this.sequence !== null && this.sequence !== sequence) {
+      // What is half done is of an older picture, unless this one is older.
+      if (((sequence - this.sequence) | 0) < 0) return null;
+      this.clear();
+    }
+    this.sequence = sequence;
+    this.parts[half - 1] = tint;
+    const [u, v] = this.parts;
+    if (!u || !v) return null;
+    this.clear();
+    return { u, v };
+  }
+
+  clear() {
+    this.sequence = null;
+    this.parts = [null, null];
+  }
+}
+
+/**
+ * The decoder's setup for a colour picture. Its luma has to be read as bytes,
+ * and hardware decoders often hand out frames that cannot be (no format, or
+ * BGRA), so a software decoder comes first where there is one.
+ */
+export async function tintConfig(config: VideoDecoderConfig): Promise<VideoDecoderConfig> {
+  try {
+    const soft: VideoDecoderConfig = { ...config, hardwareAcceleration: 'prefer-software' };
+    const support = await VideoDecoder.isConfigSupported(soft);
+    if (support.supported === true) return soft;
+  } catch {
+    // The plain one, then.
+  }
+  return config;
+}
+
 export interface Matrix {
   kr: number;
   kb: number;
@@ -63,7 +129,7 @@ const clamp = (v: number) => Math.min(1, Math.max(0, v));
  * What the shader does for one pixel, all values from 0 to 1: `main` is the
  * RGB of the main picture, of which only the luma is used, `u` and `v` the
  * luma of the colour picture (a byte, as a share of 255) at the pixel's place
- * in its upper and lower half.
+ * in its upper and lower half, or in each of the halves.
  */
 export function combine(
   main: readonly [number, number, number],
@@ -90,7 +156,8 @@ void main() { gl_Position = vec4(corner, 0.0, 1.0); }`;
 const FRAGMENT = `#version 300 es
 precision highp float;
 uniform sampler2D mainPicture;
-uniform sampler2D tintPicture;
+uniform sampler2D tintU;
+uniform sampler2D tintV;
 uniform vec2 matrix; // kr, kb
 out vec4 colour;
 void main() {
@@ -101,8 +168,8 @@ void main() {
   float kb = matrix.y;
   float kg = 1.0 - kr - kb;
   float y = dot(rgb, vec3(kr, kg, kb));
-  float u = texelFetch(tintPicture, at, 0).r;
-  float v = texelFetch(tintPicture, at + ivec2(0, size.y), 0).r;
+  float u = texelFetch(tintU, at, 0).r;
+  float v = texelFetch(tintV, at, 0).r;
   float cb = (u * 255.0 - 16.0) / 219.0 - 0.5;
   float cr = (v * 255.0 - 16.0) / 219.0 - 0.5;
   float r = y + 2.0 * (1.0 - kr) * cr;
@@ -163,7 +230,7 @@ function compile(gl: WebGL2RenderingContext, type: number, source: string): WebG
 export class ColourMixer {
   readonly canvas = document.createElement('canvas');
   private readonly gl: WebGL2RenderingContext;
-  private readonly textures: [WebGLTexture, WebGLTexture];
+  private readonly textures: [WebGLTexture, WebGLTexture, WebGLTexture];
   private readonly matrix: WebGLUniformLocation | null;
 
   constructor() {
@@ -198,19 +265,21 @@ export class ColourMixer {
       gl.uniform1i(gl.getUniformLocation(program, name), unit);
       return texture;
     };
-    this.textures = [make(0, 'mainPicture'), make(1, 'tintPicture')];
+    this.textures = [make(0, 'mainPicture'), make(1, 'tintU'), make(2, 'tintV')];
     this.matrix = gl.getUniformLocation(program, 'matrix');
   }
 
   /**
-   * Draw `main` with the chroma of `tint`, which is as wide and twice as
-   * high. The result is on `canvas`.
+   * Draw `main` with the chroma `u` and `v`, which are as large as it. The
+   * result is on `canvas`.
    */
-  draw(main: VideoFrame, tint: Tint, matrix: Matrix) {
+  draw(main: VideoFrame, { u, v }: Chroma, matrix: Matrix) {
     const { gl, canvas } = this;
     const { displayWidth: width, displayHeight: height } = main;
-    if (tint.width !== width || tint.height !== 2 * height) {
-      throw new Error('colour picture of another size');
+    for (const part of [u, v]) {
+      if (part.width !== width || part.height !== height) {
+        throw new Error('colour picture of another size');
+      }
     }
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
@@ -220,12 +289,14 @@ export class ColourMixer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.textures[0]);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, main);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.textures[1]);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, tint.stride);
     const { R8, RED, UNSIGNED_BYTE } = gl;
-    gl.texImage2D(gl.TEXTURE_2D, 0, R8, width, 2 * height, 0, RED, UNSIGNED_BYTE, tint.luma);
+    [u, v].forEach((part, index) => {
+      gl.activeTexture(gl.TEXTURE1 + index);
+      gl.bindTexture(gl.TEXTURE_2D, this.textures[1 + index]);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, part.stride);
+      gl.texImage2D(gl.TEXTURE_2D, 0, R8, width, height, 0, RED, UNSIGNED_BYTE, part.luma);
+    });
     gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
     gl.uniform2f(this.matrix, matrix.kr, matrix.kb);
     gl.drawArrays(gl.TRIANGLES, 0, 3);

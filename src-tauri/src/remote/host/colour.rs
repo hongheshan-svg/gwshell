@@ -3,7 +3,8 @@
 //! encoders and decoders mostly cannot do 4:4:4, so the colour travels as a
 //! second, ordinary 4:2:0 picture whose luma holds U on top of V, each at the
 //! full size of the screen. The viewer takes luma from the main picture and
-//! chroma from this one.
+//! chroma from this one. Where that is too high for a decoder (4K), U and V
+//! are two pictures of the size of the screen instead.
 
 use super::software::{share_out, threads, Picture, Yuv};
 use openh264::encoder::{
@@ -11,13 +12,44 @@ use openh264::encoder::{
     RateControlMode, UsageType, VuiConfig,
 };
 use openh264::OpenH264API;
-use std::time::Duration;
 
-/// How long the screen has to hold still before its colour is sent: motion
-/// stays 4:2:0 and never waits for this.
-pub const STILL: Duration = Duration::from_millis(250);
-/// Until the next try after the network had no room for it.
-pub const RETRY: Duration = Duration::from_millis(600);
+/// The most pixels an H.264 picture may have here: 4K, at level 5.1.
+const MAX_PIXELS: u64 = 3840 * 2160;
+/// The longest side some H.264 decoders take.
+const MAX_EDGE: u64 = 4096;
+/// What a colour picture takes, in tenths of a bit per pixel of the screen.
+/// A desktop of text and flat colour took 1.0 (1080p) to 1.07 (4K, 1 MB)
+/// measured, see the test at the end; photos take more, but are not still for
+/// long.
+const TENTH_BITS_PER_PIXEL: u64 = 11;
+/// A colour picture is not worth sending if the bitrate cap needs longer than
+/// this for it: the viewer would look at the plain picture meanwhile, and a
+/// colour that comes late is of a picture that was changed long ago.
+const MAX_WAIT_MS: u64 = 1500;
+
+/// Whether U and V need a picture each: one of twice the height would be
+/// larger than a decoder takes.
+pub fn halved(width: usize, height: usize) -> bool {
+    width as u64 * height as u64 * 2 > MAX_PIXELS
+}
+
+/// Whether a screen of this size can have colour pictures: in one picture of
+/// twice the height, or, if the viewer takes halves, in two.
+pub fn fits(width: usize, height: usize, halves: bool) -> bool {
+    let (w, h) = (width as u64, height as u64);
+    if !halved(width, height) {
+        return true;
+    }
+    halves && w * h <= MAX_PIXELS && w.max(h) <= MAX_EDGE
+}
+
+/// Whether the bitrate cap carries a colour picture in time. It costs about
+/// `TENTH_BITS_PER_PIXEL`, which is 1 MB for 4K, and a line that needs more than
+/// `MAX_WAIT_MS` for it is better left to the main picture.
+pub fn affordable(width: usize, height: usize, kbps: u32) -> bool {
+    let bits = width as u64 * height as u64 * TENTH_BITS_PER_PIXEL / 10;
+    bits <= u64::from(kbps) * MAX_WAIT_MS
+}
 
 /// A chroma value (16 to 240) as the luma of the colour picture. Luma of
 /// limited range ends at 235, and what lies above would be cut off.
@@ -33,19 +65,23 @@ fn colours([b, g, r]: [i32; 3]) -> [u8; 2] {
 }
 
 impl Yuv {
-    /// Fill the luma of a picture of twice the height of `picture`, and
-    /// neutral chroma, from its pixels. Both must have the same size.
-    pub(super) fn load_colour(&mut self, picture: &Picture) {
+    /// Fill the luma of a picture from the pixels of `picture`, and make the
+    /// chroma neutral. With `part` it is just U (0) or V (1), as high as
+    /// `picture`; otherwise U above V, twice as high.
+    pub(super) fn load_colour(&mut self, picture: &Picture, part: Option<usize>) {
         let (width, height) = (picture.width, picture.height);
-        let rows = (height * 2).div_ceil(threads()).max(1);
+        let high = if part.is_some() { height } else { height * 2 };
+        let rows = high.div_ceil(threads()).max(1);
         let [luma, ..] = &mut self.planes;
         std::thread::scope(|scope| {
             for (index, band) in luma.chunks_mut(rows * width).enumerate() {
                 scope.spawn(move || {
                     for (n, out) in band.chunks_exact_mut(width).enumerate() {
-                        // U above V.
                         let row = index * rows + n;
-                        let (plane, y) = (row / height, row % height);
+                        let (plane, y) = match part {
+                            Some(plane) => (plane, row),
+                            None => (row / height, row % height),
+                        };
                         let start = y * picture.stride;
                         let source = picture.pixels[start..start + width * 4].chunks_exact(4);
                         for (out, p) in out.iter_mut().zip(source) {
@@ -64,12 +100,18 @@ impl Yuv {
 pub struct ColourEncoder {
     encoder: Encoder,
     yuv: Yuv,
+    /// U and V in a picture each.
+    halves: bool,
 }
 
 impl ColourEncoder {
     pub fn new(width: usize, height: usize, fps: u32) -> Result<Self, String> {
-        // Twice as high as the screen.
-        let high = height * 2;
+        Self::with_halves(width, height, fps, halved(width, height))
+    }
+
+    fn with_halves(width: usize, height: usize, fps: u32, halves: bool) -> Result<Self, String> {
+        // Twice as high as the screen, unless that is too much.
+        let high = if halves { height } else { height * 2 };
         let settings = H264Config::new()
             // The quality asked for here, not a rate: it is one picture of a
             // screen that holds still.
@@ -88,14 +130,29 @@ impl ColourEncoder {
         // It is only set up by its first picture, which nobody gets to see.
         encoder.encode(&yuv).map_err(|e| e.to_string())?;
         share_out(&mut encoder);
-        Ok(Self { encoder, yuv })
+        Ok(Self {
+            encoder,
+            yuv,
+            halves,
+        })
     }
 
-    pub fn encode(&mut self, picture: &Picture) -> Result<Vec<u8>, String> {
-        self.yuv.load_colour(picture);
-        self.encoder.force_intra_frame();
-        let stream = self.encoder.encode(&self.yuv).map_err(|e| e.to_string())?;
-        Ok(stream.to_vec())
+    /// One picture, or U and then V.
+    pub fn encode(&mut self, picture: &Picture) -> Result<Vec<Vec<u8>>, String> {
+        let parts: &[Option<usize>] = if self.halves {
+            &[Some(0), Some(1)]
+        } else {
+            &[None]
+        };
+        parts
+            .iter()
+            .map(|&part| {
+                self.yuv.load_colour(picture, part);
+                self.encoder.force_intra_frame();
+                let stream = self.encoder.encode(&self.yuv).map_err(|e| e.to_string())?;
+                Ok(stream.to_vec())
+            })
+            .collect()
     }
 }
 
@@ -106,7 +163,7 @@ mod tests {
     use crate::remote::protocol::Codec;
     use openh264::decoder::Decoder;
     use openh264::formats::YUVSource;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// Thin red and blue lines on a contrasting ground, and some text-like
     /// coloured blocks: what 4:2:0 spoils.
@@ -193,6 +250,15 @@ mod tests {
 
     #[test]
     fn colour_pictures_bring_back_what_chroma_subsampling_loses() {
+        improvement(false);
+    }
+
+    #[test]
+    fn two_halves_bring_it_back_as_well() {
+        improvement(true);
+    }
+
+    fn improvement(halves: bool) {
         let (width, height) = (320, 180);
         let picture = lines(width, height);
         // The main picture, as always.
@@ -211,10 +277,16 @@ mod tests {
         let main_data = encoder.encode(&main).unwrap().to_vec();
         let (luma, [u, v], ..) = decode_main(&main_data);
 
-        let mut colour = ColourEncoder::new(width, height, 30).unwrap();
-        let colour_data = colour.encode(&picture).unwrap();
-        let (tinted, cw, ch) = decode(&colour_data);
-        assert_eq!((cw, ch), (width, height * 2));
+        let mut colour = ColourEncoder::with_halves(width, height, 30, halves).unwrap();
+        let made = colour.encode(&picture).unwrap();
+        assert_eq!(made.len(), if halves { 2 } else { 1 });
+        // As one list of rows, U above V, either way.
+        let mut tinted = Vec::new();
+        for data in &made {
+            let (luma, cw, ch) = decode(data);
+            assert_eq!((cw, ch), (width, if halves { height } else { height * 2 }));
+            tinted.extend(luma);
+        }
 
         let (mut plain, mut full, mut count) = (0.0f64, 0.0f64, 0.0f64);
         for y in 0..height {
@@ -249,6 +321,49 @@ mod tests {
     }
 
     #[test]
+    fn halves_are_the_two_parts_of_the_one_picture() {
+        let (width, height) = (96, 40);
+        let picture = lines(width, height);
+        let mut whole = Yuv::new(width, height * 2);
+        whole.load_colour(&picture, None);
+        let mut half = Yuv::new(width, height);
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        half.load_colour(&picture, Some(0));
+        u.extend_from_slice(&half.planes[0]);
+        half.load_colour(&picture, Some(1));
+        v.extend_from_slice(&half.planes[0]);
+        let (top, bottom) = whole.planes[0].split_at(width * height);
+        assert_eq!((top, bottom), (&u[..], &v[..]));
+        assert!(u != v, "the test picture has two different chromas");
+    }
+
+    #[test]
+    fn what_fits_in_which_form() {
+        // Up to 2560x1440 (and a bit more) in one picture of twice the height.
+        assert!(!halved(1920, 1080) && !halved(2560, 1440));
+        assert!(fits(2560, 1440, false));
+        // 4K and Retina only in halves, if the viewer takes them.
+        for (w, h) in [(3840, 2160), (2880, 1800), (3456, 2234), (2160, 3840)] {
+            assert!(halved(w, h));
+            assert!(fits(w, h, true), "{w}x{h}");
+            assert!(!fits(w, h, false), "{w}x{h}");
+        }
+        // Nothing above 4K, in pixels or in the long side.
+        assert!(!fits(5120, 2880, true) && !fits(3840, 2400, true));
+        assert!(!fits(4320, 1800, true));
+    }
+
+    #[test]
+    fn colour_waits_for_a_line_that_carries_it_soon_enough() {
+        // 1 MB at 4K: 1.5 s at 6 Mbit/s.
+        assert!(affordable(3840, 2160, 7_000));
+        assert!(!affordable(3840, 2160, 5_500));
+        assert!(affordable(1920, 1080, 1_600));
+        assert!(!affordable(1920, 1080, 1_400));
+        assert!(!affordable(1920, 1080, 0));
+    }
+
+    #[test]
     fn squeezed_chroma_stays_inside_the_range_of_luma() {
         assert_eq!(squeeze(16), 16);
         assert_eq!(squeeze(240), 235);
@@ -258,8 +373,12 @@ mod tests {
     /// Run it optimised: debug builds are many times slower.
     #[test]
     #[ignore = "measures this computer"]
-    fn how_big_and_slow_a_full_hd_colour_picture_is() {
-        let (width, height) = (1920, 1080);
+    fn how_big_and_slow_colour_pictures_are() {
+        measure(1920, 1080);
+        measure(3840, 2160);
+    }
+
+    fn measure(width: usize, height: usize) {
         let mut picture = lines(width, height);
         // Something like a desktop: light ground, dark text, a few colours.
         for y in 0..height {
@@ -288,11 +407,16 @@ mod tests {
         const RUNS: u32 = 10;
         for _ in 0..RUNS {
             let start = Instant::now();
-            size += colour.encode(&picture).unwrap().len();
+            size += colour
+                .encode(&picture)
+                .unwrap()
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>();
             time += start.elapsed();
         }
         println!(
-            "colour picture {} KiB, {:?} to make",
+            "colour picture of {width}x{height}: {} KiB, {:?} to make",
             size / RUNS as usize / 1024,
             time / RUNS
         );

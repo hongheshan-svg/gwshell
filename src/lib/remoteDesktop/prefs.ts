@@ -157,6 +157,8 @@ const FINAL_ERRORS = new Set([
   'taken_over',
   'idle',
   'host_unverified',
+  'not_member',
+  'member_unknown',
   'no_decoder',
   'session not found',
 ]);

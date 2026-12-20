@@ -3,10 +3,12 @@
 import {
   ColourMixer,
   ColourPairing,
+  TintAssembly,
   colourAvailable,
   matrixOf,
   readTint,
-  type Tint,
+  tintConfig,
+  type Chroma,
 } from './colour';
 import { codecString, parseFrame, type RemoteFrame } from './video';
 
@@ -42,9 +44,19 @@ export class RemotePicture {
   private mixerFailed = false;
   private tintDecoder: VideoDecoder | null = null;
   private tintCodec = '';
+  private readonly assembly = new TintAssembly();
+  /**
+   * What the tint decoder is at. Each is a keyframe, so they come out as they
+   * went in; the timestamps do not always (WebKitGTK gave two the same).
+   */
+  private tintQueue: { sequence: number; half: number }[] = [];
+  private tintCount = 0;
+  /** Decoder setups by codec and size, and the pictures waiting for one. */
+  private readonly tintConfigs = new Map<string, VideoDecoderConfig>();
+  private readonly tintWaiting = new Map<string, RemoteFrame[]>();
   /** The picture on screen, kept to be combined with its colour. */
   private held: { sequence: number; frame: VideoFrame } | null = null;
-  private tint: { sequence: number; luma: Tint } | null = null;
+  private tint: ({ sequence: number } & Chroma) | null = null;
   /** Sequence numbers by capture time, as the decoder only hands back that. */
   private readonly sequences = new Map<number, number>();
 
@@ -71,6 +83,7 @@ export class RemotePicture {
       this.sequences.set(frame.captureUs, frame.sequence);
       if (this.sequences.size > 64) this.sequences.delete(this.sequences.keys().next().value ?? 0);
       this.tint = null;
+      this.assembly.clear();
     }
     const expected = this.nextSequence;
     this.nextSequence = (frame.sequence + 1) >>> 0;
@@ -132,11 +145,35 @@ export class RemotePicture {
   private pushColour(frame: RemoteFrame) {
     // Only of the newest picture, and only while it is wanted.
     if (!this.colourOn || !frame.keyframe || !this.pairing.colourArrived(frame.sequence)) return;
-    if (this.tintDecoder && this.tintDecoder.decodeQueueSize > 1) return;
+    if (this.tintDecoder && this.tintDecoder.decodeQueueSize > 2) return;
     try {
       const codec = codecString('h264', frame.data);
       if (!codec) return;
-      const key = `${codec} ${frame.width}x${frame.height}`;
+      // A whole colour picture is twice as high as the screen, a half is not.
+      const codedHeight = frame.half === 0 ? frame.height * 2 : frame.height;
+      const key = `${codec} ${frame.width}x${codedHeight}`;
+      const config = this.tintConfigs.get(key);
+      if (!config) {
+        // Which decoder can give back its luma is found out once.
+        const waiting = this.tintWaiting.get(key);
+        if (waiting) {
+          waiting.push(frame);
+          return;
+        }
+        this.tintWaiting.set(key, [frame]);
+        void tintConfig({
+          codec,
+          codedWidth: frame.width,
+          codedHeight,
+          optimizeForLatency: true,
+        }).then((found) => {
+          this.tintConfigs.set(key, found);
+          const frames = this.tintWaiting.get(key) ?? [];
+          this.tintWaiting.delete(key);
+          frames.forEach((f) => this.pushColour(f));
+        });
+        return;
+      }
       if (this.tintDecoder?.state !== 'configured' || key !== this.tintCodec) {
         this.closeTintDecoder();
         const decoder = new VideoDecoder({
@@ -148,18 +185,19 @@ export class RemotePicture {
             if (this.tintDecoder === decoder) this.closeTintDecoder();
           },
         });
-        decoder.configure({
-          codec,
-          codedWidth: frame.width,
-          codedHeight: frame.height * 2,
-          optimizeForLatency: true,
-        });
+        decoder.configure(config);
         this.tintDecoder = decoder;
         this.tintCodec = key;
       }
-      // Named by the picture it is of, which is what it gets back.
+      // Numbered, as timestamps have to rise and the halves come in any order.
+      this.tintCount += 1;
+      this.tintQueue.push({ sequence: frame.sequence, half: frame.half });
       this.tintDecoder?.decode(
-        new EncodedVideoChunk({ type: 'key', timestamp: frame.sequence, data: frame.data }),
+        new EncodedVideoChunk({
+          type: 'key',
+          timestamp: this.tintCount * 1000,
+          data: frame.data,
+        }),
       );
     } catch (error) {
       // The main picture is there anyway.
@@ -169,13 +207,19 @@ export class RemotePicture {
   }
 
   private async tintDecoded(picture: VideoFrame) {
-    // Wrapped around only in theory: 2^32 pictures.
-    const sequence = picture.timestamp;
+    const part = this.tintQueue.shift();
+    if (!part) {
+      picture.close();
+      return;
+    }
+    const { sequence, half } = part;
     const decoder = this.tintDecoder;
     try {
       const luma = await readTint(picture);
       if (this.tintDecoder !== decoder) return;
-      this.tint = { sequence, luma };
+      const chroma = this.assembly.add(sequence, half, luma);
+      if (!chroma) return;
+      this.tint = { sequence, ...chroma };
       this.combine();
     } catch (error) {
       this.giveUpColour(error);
@@ -199,7 +243,7 @@ export class RemotePicture {
     try {
       this.mixer ??= new ColourMixer();
       const matrix = matrixOf(held.frame.colorSpace.matrix);
-      this.mixer.draw(held.frame, tint.luma, matrix);
+      this.mixer.draw(held.frame, tint, matrix);
       const { canvas } = this.mixer;
       if (this.canvas.width !== canvas.width || this.canvas.height !== canvas.height) {
         this.canvas.width = canvas.width;
@@ -216,6 +260,7 @@ export class RemotePicture {
   private closeTintDecoder() {
     const decoder = this.tintDecoder;
     this.tintDecoder = null;
+    this.tintQueue = [];
     if (decoder && decoder.state !== 'closed') decoder.close();
   }
 
@@ -224,6 +269,8 @@ export class RemotePicture {
     this.held?.frame.close();
     this.held = null;
     this.tint = null;
+    this.assembly.clear();
+    this.tintWaiting.clear();
     this.sequences.clear();
     this.pairing.reset();
   }

@@ -4,6 +4,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { AUDIO_KIND, AudioPlayer } from './audio';
+import { canUseMic, MicCapture } from './mic';
 import {
   chooseSize,
   sizeName,
@@ -20,6 +21,7 @@ import { History } from './history';
 import { Recording, saveScreenshot, type Pointer } from './recording';
 import { Transfers } from './transfers';
 import { readyToStart, takeWish } from './apps';
+import { mayUnlockAutomatically, presenceFailure, type PresenceFailure } from './presence';
 import { CONTROLLING, Outbox } from './outbox';
 import { colourAvailable } from './colour';
 import { RemotePicture, supportsHevc } from './picture';
@@ -93,10 +95,20 @@ export interface RemoteState {
   unlocking: 'working' | 'failed' | null;
   /** Its system password is kept here, encrypted. */
   unlockSaved: boolean;
+  /** This computer can confirm (`touch_id`, `hello`), and if the saved password asks for it. */
+  presence: { kind: string | null; enabled: boolean };
+  /** Why the saved password was not used: the person must act or type it. */
+  unlockAuth: PresenceFailure | null;
   /** The host can show drawings on its screens. */
   notes: boolean;
   /** The host can send the full colour of pictures that hold still. */
   colour: boolean;
+  /** The host has a virtual microphone to play ours into. */
+  mic: boolean;
+  /** What programs there pick as microphone; without `mic`, what would give one. */
+  micName: string;
+  /** Our microphone is played there. Off at the start of every session. */
+  micOn: boolean;
   /** Displays shown in windows of their own. */
   windows: ViewWindow[];
   /** The host allows terminals and forwarded ports. */
@@ -134,6 +146,8 @@ type HostEvent =
       notes?: boolean;
       colour?: boolean;
       watching?: boolean;
+      mic?: boolean;
+      mic_name?: string;
     }
   | { t: 'asking' }
   | { t: 'error'; message: string }
@@ -141,6 +155,7 @@ type HostEvent =
   | { t: 'cursor'; cursor: RemoteCursor }
   | { t: 'privacy'; on: boolean }
   | { t: 'silence'; on: boolean }
+  | { t: 'mic'; on: boolean }
   | { t: 'locked'; on: boolean }
   | { t: 'route'; relayed: boolean }
   | { t: 'offer'; entries: Offered[] }
@@ -201,10 +216,15 @@ export class RemoteSession {
     apps: false,
     notes: false,
     colour: false,
+    mic: false,
+    micName: '',
+    micOn: false,
     windows: [],
     locked: false,
     unlocking: null,
     unlockSaved: false,
+    presence: { kind: null, enabled: false },
+    unlockAuth: null,
     relayed: null,
     loss: 0,
     offers: [],
@@ -222,6 +242,7 @@ export class RemoteSession {
   /** What the host said last about itself, which may be why it ends. */
   private reason: string | null = null;
   readonly audio = new AudioPlayer();
+  private readonly microphone = new MicCapture();
   readonly transfers: Transfers;
   readonly history: History;
   /** Where the file panel was, for opening it again. */
@@ -250,6 +271,7 @@ export class RemoteSession {
   private keepSize = false;
   /** The lock state at the start has been dealt with. */
   private lockSeen = false;
+  private active = true;
   private unlockTimer: ReturnType<typeof setTimeout> | null = null;
   /** Pings sent since the last answer. */
   private unanswered = 0;
@@ -534,10 +556,9 @@ export class RemoteSession {
   /** Without a password, use the saved one. */
   async unlock(password: string, remember: boolean) {
     const { tabId, sessionId } = this;
-    this.update({ unlocking: 'working' });
+    this.update({ unlocking: 'working', unlockAuth: null });
     if (this.unlockTimer) clearTimeout(this.unlockTimer);
-    // The host cannot tell whether the password was right: it unlocks or not.
-    this.unlockTimer = setTimeout(() => this.unlockFailed(), UNLOCK_WAIT_MS);
+    this.unlockTimer = null;
     try {
       const sent = await invoke<boolean>('remote_unlock', {
         tabId,
@@ -545,10 +566,41 @@ export class RemoteSession {
         password: password || null,
         remember,
       });
+      // The host cannot tell whether the password was right: it unlocks or not.
+      // Counted from here, as the person may take a while to confirm.
       if (!sent) this.unlockFailed();
+      else if (this.state.locked && this.state.unlocking === 'working') {
+        this.unlockTimer = setTimeout(() => this.unlockFailed(), UNLOCK_WAIT_MS);
+      }
     } catch (error) {
+      const refused = presenceFailure(error);
       if (String(error) === 'password_not_saved') this.update({ notice: 'password_not_saved' });
+      else if (refused) this.unlockRefused(refused);
       else this.unlockFailed();
+    }
+    await this.loadUnlockSaved();
+  }
+
+  /** The confirmation before the saved password did not happen. */
+  private unlockRefused(why: PresenceFailure) {
+    if (this.unlockTimer) clearTimeout(this.unlockTimer);
+    this.unlockTimer = null;
+    this.update({ unlocking: null, unlockAuth: why });
+  }
+
+  /** Whether the person is looking at this tab right now. */
+  setActive(active: boolean) {
+    this.active = active;
+  }
+
+  async setPresence(enabled: boolean) {
+    try {
+      await invoke('remote_presence_set', { enabled });
+    } catch (error) {
+      const refused = presenceFailure(error);
+      // Cancelling the confirmation just leaves things as they were.
+      if (refused === 'controlled') this.update({ notice: 'being_controlled' });
+      else if (refused !== 'cancelled') this.update({ notice: 'presence_failed' });
     }
     await this.loadUnlockSaved();
   }
@@ -562,7 +614,10 @@ export class RemoteSession {
   private async loadUnlockSaved() {
     const { sessionId } = this;
     const saved = await invoke<boolean>('remote_unlock_saved', { sessionId }).catch(() => false);
-    this.update({ unlockSaved: saved === true });
+    const presence = await invoke<{ kind: string | null; enabled: boolean }>(
+      'remote_presence',
+    ).catch(() => ({ kind: null, enabled: false }));
+    this.update({ unlockSaved: saved === true, presence });
   }
 
   async forgetUnlock() {
@@ -589,7 +644,16 @@ export class RemoteSession {
     // Only once, and only if it was locked before we came: a wrong password
     // tried over and over would lock the account, and a user who just locked
     // the screen wants it locked.
-    if (generation === this.generation && first && unlockSaved && possible && unlocking === null) {
+    const inFront = this.active && document.hasFocus() && document.visibilityState === 'visible';
+    const may = mayUnlockAutomatically({
+      first,
+      saved: unlockSaved,
+      possible,
+      idle: unlocking === null,
+      confirmOn: this.state.presence.enabled,
+      inFront,
+    });
+    if (generation === this.generation && may) {
       await this.unlock('', false);
     }
   }
@@ -609,6 +673,26 @@ export class RemoteSession {
     if (on) this.audio.start();
     // A recording would wait for a sound track that is gone.
     if (!on && this.state.recording === null) this.audio.close();
+  }
+
+  /** Must be called from a click: the system asks for the microphone then. */
+  async setMic(on: boolean) {
+    if (!on) {
+      this.microphone.stop();
+      this.update({ micOn: false });
+      this.send({ t: 'set_mic', on: false });
+      return;
+    }
+    if (!canUseMic(this.state)) return;
+    try {
+      // False if it was switched off again or the session ended meanwhile.
+      if (!(await this.microphone.start(this.tabId))) return;
+    } catch (error) {
+      const denied = error instanceof DOMException && error.name === 'NotAllowedError';
+      this.update({ notice: denied ? 'mic_denied' : 'mic_failed' });
+      return;
+    }
+    this.send({ t: 'set_mic', on: true });
   }
 
   async screenshot() {
@@ -805,6 +889,7 @@ export class RemoteSession {
       max_edge: maxEdge,
       hevc: this.hevc && !prefs.h264Only,
       colour,
+      halves: colour,
     });
   }
 
@@ -845,10 +930,15 @@ export class RemoteSession {
         notes: event.notes === true,
         colour: event.colour === true,
         watching: event.watching === true,
+        mic: event.mic === true,
+        micName: event.mic_name ?? '',
+        // Each session, and each new connection, starts with it off.
+        micOn: false,
         // Only now has a reconnection really worked.
         retry: 0,
       });
       this.restarting = false;
+      this.microphone.stop();
       if (event.wake?.length) localStorage.setItem(this.wakeKey, JSON.stringify(event.wake));
       if (this.state.status === 'asking') this.begin();
       else this.startVideo();
@@ -866,6 +956,10 @@ export class RemoteSession {
       void this.handleLocked(event.on);
     } else if (event.t === 'silence') {
       this.update({ silent: event.on });
+    } else if (event.t === 'mic') {
+      // The host also ends it by itself.
+      if (!event.on) this.microphone.stop();
+      this.update({ micOn: event.on });
     } else if (event.t === 'route') {
       if (event.relayed !== this.state.relayed) this.update({ relayed: event.relayed });
     } else if (event.t === 'power_plan') {
@@ -982,6 +1076,7 @@ export class RemoteSession {
     this.recording?.stop();
     this.picture.reset();
     this.audio.close();
+    this.microphone.stop();
     this.outbox.clear();
     this.onConnected(false);
     invoke('remote_disconnect', { tabId: this.tabId, comingBack }).catch(() => {});
