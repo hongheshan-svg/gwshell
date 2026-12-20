@@ -283,7 +283,8 @@ pub fn forget() {
     });
 }
 
-fn may_come_back(connection: &Connection) -> bool {
+/// Whether its user will be back, or is already, after this connection ended.
+pub fn may_come_back(connection: &Connection) -> bool {
     match connection.close_reason() {
         Some(ConnectionError::ApplicationClosed(close)) => close.reason == link::COMING_BACK,
         // Only this side knows why it did that.

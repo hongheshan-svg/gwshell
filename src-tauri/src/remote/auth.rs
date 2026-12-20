@@ -8,7 +8,7 @@
 use parking_lot::Mutex;
 use ring::hmac;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const CONTROLLER_LABEL: &[u8] = b"gwshell-remote-v1 controller";
@@ -18,6 +18,7 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MAX_FAILURES_PER_PEER: usize = 5;
 /// Endpoint ids are free to create, so a per-peer limit alone is no limit.
 const MAX_FAILURES_TOTAL: usize = 30;
+const MAX_KNOWN: usize = 64;
 
 /// One side of an exchange that has sent its message and awaits the peer's.
 pub struct Exchange {
@@ -115,6 +116,9 @@ impl Confirmation {
 #[derive(Default)]
 pub struct AttemptLimiter {
     attempts: Mutex<HashMap<[u8; 32], Vec<Instant>>>,
+    /// Who knew the password before. Strangers cannot lock them out by using
+    /// up the attempts of all.
+    known: Mutex<VecDeque<[u8; 32]>>,
 }
 
 impl AttemptLimiter {
@@ -132,7 +136,8 @@ impl AttemptLimiter {
         });
         let total: usize = attempts.values().map(Vec::len).sum();
         let own = attempts.get(peer).map_or(0, Vec::len);
-        if total >= MAX_FAILURES_TOTAL || own >= MAX_FAILURES_PER_PEER {
+        let crowded = total >= MAX_FAILURES_TOTAL && !self.known.lock().contains(peer);
+        if crowded || own >= MAX_FAILURES_PER_PEER {
             return false;
         }
         attempts.entry(*peer).or_default().push(now);
@@ -142,6 +147,12 @@ impl AttemptLimiter {
     /// Forget a peer's attempts once it has authenticated.
     pub fn succeeded(&self, peer: &[u8; 32]) {
         self.attempts.lock().remove(peer);
+        let mut known = self.known.lock();
+        known.retain(|id| id != peer);
+        known.push_back(*peer);
+        if known.len() > MAX_KNOWN {
+            known.pop_front();
+        }
     }
 }
 
@@ -209,6 +220,12 @@ mod tests {
         let start = Instant::now();
         for i in 0..MAX_FAILURES_TOTAL {
             assert!(limiter.begin_at(&[i as u8; 32], start));
+        }
+        assert!(!limiter.begin_at(&[0xff; 32], start));
+        // Somebody who got in before still may, as often as anyone.
+        limiter.succeeded(&[0xff; 32]);
+        for _ in 0..MAX_FAILURES_PER_PEER {
+            assert!(limiter.begin_at(&[0xff; 32], start));
         }
         assert!(!limiter.begin_at(&[0xff; 32], start));
     }

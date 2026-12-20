@@ -85,7 +85,7 @@ impl Servers {
             return Err("bad_proxy_address".into());
         };
         let bridge = socks::bridge(&format!("{host}:{port}")).map_err(|e| e.to_string())?;
-        let url = format!("http://{bridge}").parse();
+        let url = bridge.url().parse();
         url.map(Some).map_err(|_| "bad_proxy_address".into())
     }
 

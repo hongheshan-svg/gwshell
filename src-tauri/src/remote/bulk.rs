@@ -8,6 +8,7 @@ use super::{apps, terminal, tunnel};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -876,8 +877,45 @@ const MAX_DEPTH: usize = 64;
 const MAX_CLIPBOARD_FILES: u64 = 200 * 1024 * 1024;
 pub const CLIPBOARD_TOO_LARGE: &str = "clipboard_files_too_large";
 
+/// How long copied files stay when the app ended before clearing them away.
+const KEEP_COPIES: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+
+/// Clear away the folders of `private_temp_dir` that are older than `age`.
+fn sweep_copies(temp: &Path, age: Duration) {
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(".gwshell-")?.strip_suffix(".clipboard"))
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        // Of the entry itself, so a link is never followed.
+        let old = |meta: std::fs::Metadata| {
+            let since = meta.modified().ok()?.elapsed().ok()?;
+            Some(meta.is_dir() && since > age)
+        };
+        if ours && entry.metadata().ok().and_then(old) == Some(true) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Files a host copied, on this disk until dropped.
+struct Copied(PathBuf);
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let path = std::mem::take(&mut self.0);
+        std::thread::spawn(move || std::fs::remove_dir_all(path));
+    }
+}
+
+/// The latest is on the clipboard; the one before may still be being pasted.
+static COPIED: Mutex<VecDeque<Copied>> = Mutex::new(VecDeque::new());
+const MOST_COPIED: usize = 2;
+
 /// Readable by this user only: the system's temp folder may be shared.
 fn private_temp_dir() -> Result<PathBuf, String> {
+    sweep_copies(&std::env::temp_dir(), KEEP_COPIES);
     let path = std::env::temp_dir().join(format!(".gwshell-{}.clipboard", uuid::Uuid::new_v4()));
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
@@ -948,7 +986,8 @@ pub async fn pull_clipboard(
     connection: &Connection,
     files: Vec<ClipboardFile>,
 ) -> Result<Vec<PathBuf>, String> {
-    let dir = private_temp_dir()?;
+    let copied = Copied(private_temp_dir()?);
+    let dir = copied.0.clone();
     // The host stated no size we could trust, so count what really arrives.
     let too_much = tokio::sync::Notify::new();
     let finished = AtomicU64::new(0);
@@ -984,8 +1023,12 @@ pub async fn pull_clipboard(
         result = fetch => result,
         _ = too_much.notified() => Err(CLIPBOARD_TOO_LARGE.to_string()),
     };
-    if result.is_err() {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+    if result.is_ok() {
+        let mut all = COPIED.lock();
+        all.push_back(copied);
+        if all.len() > MOST_COPIED {
+            all.pop_front();
+        }
     }
     result
 }
@@ -1312,6 +1355,22 @@ mod tests {
         shell: false,
         apps: false,
     };
+
+    #[test]
+    fn only_old_folders_of_our_own_are_swept() {
+        let temp = tempfile::tempdir().unwrap();
+        let ours = format!(".gwshell-{}.clipboard", uuid::Uuid::new_v4());
+        let others = [".gwshell-mine.clipboard", "documents", "x.clipboard"];
+        for name in others.iter().copied().chain([ours.as_str()]) {
+            std::fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        sweep_copies(temp.path(), Duration::from_secs(60));
+        assert!(temp.path().join(&ours).exists());
+        std::thread::sleep(Duration::from_millis(50));
+        sweep_copies(temp.path(), Duration::ZERO);
+        assert!(!temp.path().join(&ours).exists());
+        assert!(others.iter().all(|name| temp.path().join(name).exists()));
+    }
 
     #[tokio::test]
     async fn programs_are_listed_and_started_only_where_allowed() {

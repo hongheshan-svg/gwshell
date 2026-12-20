@@ -102,6 +102,18 @@ pub async fn remote_host_renew_code(state: State<'_, Arc<AppState>>) -> Result<(
     Ok(())
 }
 
+/// Replace the device code; the old one stops working.
+#[tauri::command]
+pub async fn remote_host_new_device_code(
+    state: State<'_, Arc<AppState>>,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    state
+        .remote
+        .new_device_code(state.inner(), &app_handle)
+        .await
+}
+
 /// Whether the monitors may be dimmed during the privacy screen.
 #[tauri::command]
 pub async fn remote_dim_status(
@@ -159,6 +171,11 @@ pub async fn remote_connect(
     let password = if code.starts_with(crate::remote::member_sessions::PREFIX) {
         String::new()
     } else {
+        // A visitor may go on to another computer only with a password they
+        // know themselves, not with the one saved here.
+        if !password.as_ref().is_some_and(|p| !p.is_empty()) {
+            state.remote.check_unguarded().await?;
+        }
         password
             .or(session.password)
             .filter(|p| !p.is_empty())

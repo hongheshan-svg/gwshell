@@ -128,6 +128,7 @@ pub fn run() {
             commands::remote::remote_host_request,
             commands::remote::remote_host_answer,
             commands::remote::remote_host_renew_code,
+            commands::remote::remote_host_new_device_code,
             commands::remote::remote_host_choose_code,
             commands::remote::remote_host_power_plan,
             commands::remote::remote_host_power_cancel,

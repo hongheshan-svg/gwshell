@@ -112,13 +112,14 @@ impl Gate {
         reason: &str,
         now: Instant,
     ) -> Result<(), String> {
-        if !enabled {
-            return Ok(());
-        }
-        // Whoever controls this computer can type into the prompt, so it
-        // proves nothing. They can still type the password themselves.
+        // Whoever controls this computer must not go on to others with what is
+        // saved here, and can type into the prompt, so it proves nothing. They
+        // can still type the password themselves.
         if guarded {
             return Err("being_controlled".into());
+        }
+        if !enabled {
+            return Ok(());
         }
         let recent = self
             .confirmed
@@ -491,8 +492,9 @@ mod tests {
         assert!(gate.allow_saved(&fake, true, false, "a", "x").await.is_ok());
         let result = gate.allow_saved(&fake, true, true, "a", "x").await;
         assert_eq!(result, Err("being_controlled".into()));
-        // Off means the old behaviour, controlled or not.
-        assert!(gate.allow_saved(&fake, false, true, "a", "x").await.is_ok());
+        // Also when nothing has to be confirmed.
+        let result = gate.allow_saved(&fake, false, true, "a", "x").await;
+        assert_eq!(result, Err("being_controlled".into()));
     }
 
     #[tokio::test]

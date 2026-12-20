@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { TranslationKeys } from '../../i18n';
+import { useConfirm } from '../../hooks/useConfirm';
 import { RemoteDimRow } from './RemoteDimRow';
 import { RemoteLog } from './RemoteLog';
 import { Row, SectionTitle, Sel, Toggle } from './SettingsControls';
@@ -182,6 +183,7 @@ export const RemoteHostSection: React.FC = () => {
     localStorage.setItem(HIDE_KEY, covered ? '0' : '1');
     setCovered(!covered);
   };
+  const confirm = useConfirm();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [vault, setVault] = useState(false);
@@ -223,6 +225,15 @@ export const RemoteHostSection: React.FC = () => {
       setBusy(false);
       refresh();
     }
+  };
+
+  const newDeviceCode = async () => {
+    const sure = await confirm({
+      title: t('remote_host_new_code_title'),
+      message: t('remote_host_new_code_message'),
+      confirmLabel: t('remote_host_code_renew'),
+    });
+    if (sure) await run(() => invoke('remote_host_new_device_code'));
   };
 
   /** Says what is wrong right there: the page is long. */
@@ -313,6 +324,15 @@ export const RemoteHostSection: React.FC = () => {
             </code>
             <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={cover}>
               {t(covered ? 'remote_show' : 'remote_hide')}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              style={{ marginLeft: 8 }}
+              disabled={busy}
+              onClick={() => void newDeviceCode()}
+            >
+              {t('remote_host_code_renew')}
             </button>
           </Row>
           <Row label={t('remote_password')} desc={t('remote_host_password_desc')}>
