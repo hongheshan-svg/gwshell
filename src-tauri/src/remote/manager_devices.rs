@@ -182,12 +182,15 @@ impl RemoteManager {
         let _ = devices_net::serve(endpoint, connection, &self.devices, &confirm).await;
     }
 
-    fn tell_the_user(&self) {
-        let app = self.app.lock().clone();
-        if let Some(app) = app {
-            let _ = app.emit(HOST_EVENT, ());
-            crate::tray::show(&app);
+    fn tell(&self, what: Tell) {
+        let tell = self.tell.lock().clone();
+        if let Some(tell) = tell {
+            tell(what);
         }
+    }
+
+    fn tell_the_user(&self) {
+        self.tell(Tell::Asked);
     }
 
     /// Let the user decide whether a computer that knew the pairing code may
@@ -291,7 +294,16 @@ impl RemoteManager {
 
     /// Load the list. Only a computer that is in a group starts anything.
     pub(super) async fn devices_start(self: &Arc<Self>, state: &Arc<AppState>, app: &AppHandle) {
-        *self.app.lock() = Some(app.clone());
+        let window = app.clone();
+        *self.tell.lock() = Some(Arc::new(move |what| match what {
+            Tell::Asked => {
+                let _ = window.emit(HOST_EVENT, ());
+                crate::tray::show(&window);
+            }
+            Tell::Pairing => {
+                let _ = window.emit(DEVICES_EVENT, ());
+            }
+        }));
         let saved = blocking(state, |db| {
             Ok((
                 db.load_app_setting_key(DEVICES_KEY)?,
@@ -521,10 +533,7 @@ impl RemoteManager {
     }
 
     fn tell_the_user_quietly(&self) {
-        let app = self.app.lock().clone();
-        if let Some(app) = app {
-            let _ = app.emit(DEVICES_EVENT, ());
-        }
+        self.tell(Tell::Pairing);
     }
 
     pub async fn stop_pairing(self: &Arc<Self>, state: &Arc<AppState>) {

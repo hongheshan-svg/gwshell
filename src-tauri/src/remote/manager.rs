@@ -146,6 +146,17 @@ pub struct Request {
     pub member: bool,
 }
 
+type Teller = Arc<dyn Fn(Tell) + Send + Sync>;
+
+/// What the window is told about the user's devices.
+#[derive(Clone, Copy)]
+enum Tell {
+    /// A question to the user came or went: show the window.
+    Asked,
+    /// The pairing code is no longer good.
+    Pairing,
+}
+
 struct Asking {
     request: Request,
     until: Instant,
@@ -311,7 +322,9 @@ pub struct RemoteManager {
     pub devices: Arc<Devices>,
     /// Accepts connections for `DEVICES_ALPN` while hosting is off.
     door: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    app: Mutex<Option<AppHandle>>,
+    /// Not the app's handle itself: dropping one links the whole window
+    /// system into the tests, which cannot start with it on Windows.
+    tell: Mutex<Option<Teller>>,
     pairing_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     syncer: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// By id, with the session each belongs to.
