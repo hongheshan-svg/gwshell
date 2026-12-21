@@ -66,17 +66,20 @@ u.clearDismissedVersion();
 assert.equal(u.getDismissedVersion(), null);
 
 // 6. Tauri config & capabilities OTA invariants (prevents regression of relaunch permission)
-const caps = JSON.parse(
-  fs.readFileSync(path.join(root, 'src-tauri/capabilities/default.json'), 'utf8'),
-);
+// Updates are for desktops only (desktop.json); phones update from their store.
+const capsOf = (file) =>
+  JSON.parse(fs.readFileSync(path.join(root, 'src-tauri/capabilities', file), 'utf8'));
+const caps = capsOf('default.json');
+const desktop = capsOf('desktop.json');
+assert.deepEqual(desktop.platforms, ['linux', 'macOS', 'windows']);
 for (const required of [
   'updater:allow-check',
   'updater:allow-download-and-install',
   'process:allow-restart',
 ]) {
   assert.ok(
-    caps.permissions.includes(required),
-    `capabilities/default.json missing required OTA permission: ${required}`,
+    caps.permissions.includes(required) || desktop.permissions.includes(required),
+    `capabilities missing required OTA permission: ${required}`,
   );
 }
 

@@ -406,6 +406,15 @@ impl Platform for Shared {
     fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
         self.platform.start_mic()
     }
+    fn extra_screen_support(&self) -> bool {
+        self.platform.extra_screen_support()
+    }
+    fn add_extra_screen(&self) -> Result<Box<dyn Send>, String> {
+        if !self.leads {
+            return Err("extra_screen_failed".into());
+        }
+        self.platform.add_extra_screen()
+    }
 }
 
 #[cfg(test)]

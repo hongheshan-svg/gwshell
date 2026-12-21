@@ -11,7 +11,9 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager};
+#[cfg(desktop)]
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 /// Enough for a very busy screen, and a limit for a hostile controller.
 const MAX_POINTS: usize = 50_000;
@@ -95,6 +97,13 @@ fn label(display: u32) -> String {
     ["remote-notes-", &display.to_string()].concat()
 }
 
+/// Nobody controls a phone, so nobody draws on it.
+#[cfg(mobile)]
+fn open(_app: &AppHandle, _display: u32, _area: DisplayArea) -> tauri::Result<()> {
+    Ok(())
+}
+
+#[cfg(desktop)]
 fn open(app: &AppHandle, display: u32, area: DisplayArea) -> tauri::Result<()> {
     let builder =
         WebviewWindowBuilder::new(app, label(display), WebviewUrl::App("index.html".into()))

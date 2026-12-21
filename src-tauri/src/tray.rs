@@ -10,6 +10,8 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
+pub use crate::tray_text::english;
+
 const ICON: &str = "main";
 
 pub fn quit(app: &AppHandle) -> ! {
@@ -68,16 +70,6 @@ fn add_icon(app: &AppHandle, english: bool) -> tauri::Result<()> {
     }
     icon.build(app)?;
     Ok(())
-}
-
-/// Whether the app speaks English, for texts shown by the system.
-pub fn english(db: &crate::database::Database) -> bool {
-    db.load_app_settings()
-        .ok()
-        .flatten()
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-        .and_then(|settings| Some(settings.get("language")?.as_str()?.starts_with(['e', 'E'])))
-        .unwrap_or(false)
 }
 
 /// Hide the window behind an icon in the tray.

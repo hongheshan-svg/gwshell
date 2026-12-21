@@ -4,7 +4,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::mpsc as sync_mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(desktop)]
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// With a change counter a check costs next to nothing, so check often: a copy
@@ -60,6 +62,7 @@ fn change_count() -> Option<u64> {
     None
 }
 
+#[cfg(desktop)]
 fn encode(image: &arboard::ImageData) -> Option<Image> {
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, image.width as u32, image.height as u32);
@@ -72,6 +75,7 @@ fn encode(image: &arboard::ImageData) -> Option<Image> {
     Some(Image { png })
 }
 
+#[cfg(desktop)]
 fn decode(image: &Image) -> Option<arboard::ImageData<'static>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(&image.png));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -92,6 +96,7 @@ fn decode(image: &Image) -> Option<arboard::ImageData<'static>> {
     })
 }
 
+#[cfg(desktop)]
 /// Decides what counts as a local change, so content that arrived from the
 /// peer is never echoed back.
 #[derive(Default)]
@@ -99,6 +104,7 @@ struct Tracker {
     last: Option<u64>,
 }
 
+#[cfg(desktop)]
 impl Tracker {
     fn is_new(&mut self, content: impl Hash) -> bool {
         let mut hasher = DefaultHasher::new();
@@ -108,6 +114,7 @@ impl Tracker {
     }
 }
 
+#[cfg(desktop)]
 struct Watcher {
     clipboard: arboard::Clipboard,
     tracker: Tracker,
@@ -115,6 +122,7 @@ struct Watcher {
     image_due: Instant,
 }
 
+#[cfg(desktop)]
 impl Watcher {
     /// New local content, if any.
     fn check(&mut self) -> Option<Clip> {
@@ -165,6 +173,14 @@ impl Watcher {
 impl ClipboardSync {
     /// Starts watching. What is already on the clipboard is not sent: it may
     /// predate the session and have nothing to do with it.
+    #[cfg(mobile)]
+    pub fn start() -> Result<Self, String> {
+        Err("no clipboard to watch on this device".into())
+    }
+
+    /// Starts watching. What is already on the clipboard is not sent: it may
+    /// predate the session and have nothing to do with it.
+    #[cfg(desktop)]
     pub fn start() -> Result<Self, String> {
         let (incoming, inbox) = sync_mpsc::channel::<Clip>();
         let (tx, changes) = mpsc::unbounded_channel();

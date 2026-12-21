@@ -328,6 +328,12 @@ function checkCapabilitiesAllowlist() {
   const errors = [];
   const allowlists = {
     'default.json': main,
+    // What only desktops have: updates and global shortcuts.
+    'desktop.json': new Set([
+      'updater:allow-check',
+      'updater:allow-download-and-install',
+      'global-shortcut:default',
+    ]),
     // Pages that only show a picture or drawings.
     'remote-windows.json': new Set([
       'core:event:allow-listen',

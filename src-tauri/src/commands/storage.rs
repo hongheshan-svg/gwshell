@@ -48,7 +48,7 @@ pub async fn append_session_log(session_name: String, data: String) -> Result<()
             .collect();
         let safe = safe.trim().trim_matches('.');
         let name = if safe.is_empty() { "session" } else { safe };
-        let dir = dirs::data_local_dir()
+        let dir = crate::paths::data_local_dir()
             .ok_or("Cannot determine data directory")?
             .join("gwshell")
             .join("logs");
@@ -211,7 +211,7 @@ pub async fn import_sessions_data(
         let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
 
         if let Some(mut backup) = full_backup::parse(&raw)? {
-            let keys_dir = dirs::data_local_dir()
+            let keys_dir = crate::paths::data_local_dir()
                 .ok_or("Cannot determine data directory")?
                 .join("gwshell")
                 .join("keys");

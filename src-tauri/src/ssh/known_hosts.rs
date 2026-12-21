@@ -98,7 +98,7 @@ pub fn verify(
 }
 
 fn known_hosts_path() -> Option<std::path::PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("gwshell").join("known_hosts.json"))
+    crate::paths::data_local_dir().map(|d| d.join("gwshell").join("known_hosts.json"))
 }
 
 pub fn load() -> HashMap<String, KnownHostEntry> {

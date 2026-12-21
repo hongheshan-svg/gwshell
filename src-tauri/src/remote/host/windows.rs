@@ -710,6 +710,14 @@ impl Platform for WindowsPlatform {
     fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
         Ok(Box::new(super::mic_windows::CableMic::start()?))
     }
+
+    fn extra_screen_support(&self) -> bool {
+        super::extra_screen_windows::available()
+    }
+
+    fn add_extra_screen(&self) -> Result<Box<dyn Send>, String> {
+        Ok(Box::new(super::extra_screen_windows::ExtraScreen::add()?))
+    }
 }
 
 impl InputSink for Injector {

@@ -592,6 +592,94 @@ async fn switch_mic(
     }
 }
 
+/// Looks after the screen made for the controller until the session ends.
+async fn switch_extra_screen(
+    platform: Arc<dyn Platform>,
+    mut wishes: mpsc::UnboundedReceiver<bool>,
+    replies: mpsc::UnboundedSender<Control>,
+) {
+    let mut screen: Option<Box<dyn Send>> = None;
+    while let Some(mut on) = wishes.recv().await {
+        while let Ok(later) = wishes.try_recv() {
+            on = later;
+        }
+        if on == screen.is_some() {
+            continue;
+        }
+        let platform = platform.clone();
+        let old = screen.take();
+        let change = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || set_extra_screen(&*platform, old, on)),
+        )
+        .await;
+        match change {
+            Ok(Ok(Ok((made, message)))) => {
+                screen = made;
+                let _ = replies.send(message);
+            }
+            Ok(Ok(Err(message))) => {
+                let _ = replies.send(Control::Error { message });
+            }
+            _ => {
+                let message = "extra_screen_failed".into();
+                let _ = replies.send(Control::Error { message });
+            }
+        }
+    }
+    if screen.is_some() {
+        let _ = tokio::task::spawn_blocking(move || drop(screen)).await;
+    }
+}
+
+/// How long Windows may take to show a screen that came or went.
+const SCREENS_SETTLE: Duration = Duration::from_secs(5);
+
+/// Make the screen, or take it away (`old`), and tell the displays then.
+fn set_extra_screen(
+    platform: &dyn Platform,
+    old: Option<Box<dyn Send>>,
+    on: bool,
+) -> Result<(Option<Box<dyn Send>>, Control), String> {
+    let before = platform.displays()?;
+    drop(old);
+    let made = if on {
+        Some(platform.add_extra_screen()?)
+    } else {
+        None
+    };
+    let deadline = Instant::now() + SCREENS_SETTLE;
+    let mut now = platform.displays()?;
+    while now.len() == before.len() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        now = platform.displays()?;
+    }
+    let display = made.as_ref().and_then(|_| new_display(&before, &now));
+    if made.is_some() && display.is_none() {
+        return Err("extra_screen_failed".into());
+    }
+    Ok((
+        made,
+        Control::ExtraScreen {
+            displays: now,
+            display,
+        },
+    ))
+}
+
+/// The display that came: by name and size, as numbers may move.
+fn new_display(before: &[Display], now: &[Display]) -> Option<u32> {
+    let known = |d: &Display| {
+        before
+            .iter()
+            .any(|b| b.name == d.name && (b.width, b.height) == (d.width, d.height))
+    };
+    let mut fresh = now.iter().filter(|d| !known(d));
+    let first = fresh.next()?;
+    // A screen of the same name and size as another would be guessed.
+    fresh.next().is_none().then_some(first.id)
+}
+
 /// Switch the controller's microphone on or off; returns how it is now.
 async fn set_mic(
     platform: &Arc<dyn Platform>,
@@ -656,24 +744,26 @@ pub async fn run(
             listing.supports_colour(),
             wake::own_addresses(),
             listing.mic_support(),
+            listing.extra_screen_support(),
         ))
     })
     .await
     .map_err(|e| e.to_string())?;
-    let (mut displays, hevc_available, colour_available, wake, mic_support) = match displays {
-        Ok(found) => found,
-        Err(message) => {
-            let notice = Control::Error {
-                message: message.clone(),
-            };
-            let _ = write_message(&mut control_tx, &notice).await;
-            let _ = control_tx.finish();
-            // Let the explanation arrive before the connection goes away.
-            let _ = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await;
-            connection.close(0u32.into(), b"unavailable");
-            return Err(message);
-        }
-    };
+    let (mut displays, hevc_available, colour_available, wake, mic_support, extra_screen) =
+        match displays {
+            Ok(found) => found,
+            Err(message) => {
+                let notice = Control::Error {
+                    message: message.clone(),
+                };
+                let _ = write_message(&mut control_tx, &notice).await;
+                let _ = control_tx.finish();
+                // Let the explanation arrive before the connection goes away.
+                let _ = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await;
+                connection.close(0u32.into(), b"unavailable");
+                return Err(message);
+            }
+        };
     let listing = Control::Displays {
         displays: displays.clone(),
         os: std::env::consts::OS.into(),
@@ -687,6 +777,7 @@ pub async fn run(
         // Someone who only looks cannot use it, so it is not offered.
         mic: mic_support.available && !watch,
         mic_name: mic_support.name.clone(),
+        extra_screen: extra_screen && !watch,
     };
     write_message(&mut control_tx, &listing).await?;
 
@@ -724,6 +815,12 @@ pub async fn run(
         wishes,
         reply_tx.clone(),
         on_mic,
+    ));
+    let (screen_wishes, wishes) = mpsc::unbounded_channel();
+    let extra = tokio::spawn(switch_extra_screen(
+        platform.clone(),
+        wishes,
+        reply_tx.clone(),
     ));
     let sound_twice = Arc::new(AtomicBool::new(false));
     let twice = sound_twice.clone();
@@ -865,6 +962,9 @@ pub async fn run(
                     Control::SetMic { on } => {
                         let _ = mic_wishes.send(on && mic_allowed);
                     }
+                    Control::SetExtraScreen { on } => {
+                        let _ = screen_wishes.send(on && extra_screen);
+                    }
                     Control::Ping { sent_us } => {
                         if let Err(e) = write_message(&mut control_tx, &Control::Pong { sent_us }).await {
                             break Err(e);
@@ -960,6 +1060,9 @@ pub async fn run(
                     if let Some(known) = displays.iter_mut().find(|d| d.id == display) {
                         (known.width, known.height) = (width, height);
                     }
+                }
+                if let Control::ExtraScreen { displays: now, .. } = &message {
+                    displays = now.clone();
                 }
                 if let Err(e) = write_message(&mut control_tx, &message).await {
                     break Err(e);
@@ -1061,7 +1164,9 @@ pub async fn run(
     reader.abort();
     transfers.abort();
     drop(mic_wishes);
+    drop(screen_wishes);
     let _ = tokio::time::timeout(Duration::from_secs(10), microphone).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), extra).await;
     connection.close(0u32.into(), b"session ended");
     // Dropping `jobs` ends the worker, which stops the capture and lifts any
     // key or button the controller still held.
@@ -1084,6 +1189,14 @@ mod tests {
         locked: Arc<std::sync::atomic::AtomicBool>,
         /// A virtual microphone is there: whether it is made, and what it heard.
         heard: Option<Heard>,
+        /// A screen that is not there can be made: whether it is.
+        extra: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+    struct Unplug(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Unplug {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
     }
     type Heard = Arc<Mutex<(bool, Vec<i16>)>>;
     struct Cable(Heard);
@@ -1148,13 +1261,41 @@ mod tests {
             if self.denied {
                 return Err("no permission".into());
             }
-            Ok(vec![Display {
+            let main = Display {
                 id: 7,
                 name: "Main".into(),
                 width: 3840,
                 height: 2160,
                 primary: true,
-            }])
+            };
+            let mut all = vec![main];
+            if self
+                .extra
+                .as_ref()
+                .is_some_and(|e| e.load(Ordering::Acquire))
+            {
+                // Before the other, so that one's number moves.
+                all.insert(
+                    0,
+                    Display {
+                        id: 7,
+                        name: "ParsecVDA".into(),
+                        width: 1920,
+                        height: 1080,
+                        primary: false,
+                    },
+                );
+                all[1].id = 8;
+            }
+            Ok(all)
+        }
+        fn extra_screen_support(&self) -> bool {
+            self.extra.is_some()
+        }
+        fn add_extra_screen(&self) -> Result<Box<dyn Send>, String> {
+            let extra = self.extra.clone().ok_or("no_extra_screen_driver")?;
+            extra.store(true, Ordering::Release);
+            Ok(Box::new(Unplug(extra)))
         }
         fn start_video(
             &self,
@@ -2171,5 +2312,143 @@ mod tests {
         }
         controller.connection.close(0u32.into(), b"");
         running.await.unwrap().unwrap();
+    }
+
+    async fn next_screens(controller: &mut Link) -> (Vec<Display>, Option<u32>) {
+        loop {
+            let message = read_message(&mut controller.control_rx, MAX_CONTROL_LEN).await;
+            match message {
+                Ok(Control::ExtraScreen { displays, display }) => return (displays, display),
+                Ok(Control::Error { message }) => panic!("{message}"),
+                Ok(_) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extra_screen_comes_when_asked_and_goes_with_the_session() {
+        let (mut controller, host, _endpoints) = connected_pair().await;
+        let made = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let platform = Arc::new(FakePlatform {
+            extra: Some(made.clone()),
+            ..Default::default()
+        });
+        let running = tokio::spawn(run(
+            host,
+            platform,
+            None,
+            Rights::default(),
+            Desk::default(),
+        ));
+        let first = read_message(&mut controller.control_rx, MAX_CONTROL_LEN).await;
+        assert!(matches!(
+            first,
+            Ok(Control::Displays {
+                extra_screen: true,
+                ..
+            })
+        ));
+        assert!(!made.load(Ordering::Acquire));
+
+        let on = Control::SetExtraScreen { on: true };
+        write_message(&mut controller.control_tx, &on)
+            .await
+            .unwrap();
+        let (displays, display) = next_screens(&mut controller).await;
+        assert_eq!(displays.len(), 2);
+        // Found by name and size, not by its number.
+        assert_eq!(display, Some(7));
+        assert!(made.load(Ordering::Acquire));
+        // Its new number is the one pictures are asked for by.
+        let start = Control::StartVideo {
+            view: 0,
+            display: 8,
+            max_fps: 60,
+            max_bitrate_kbps: 20_000,
+            max_edge: 0,
+            hevc: true,
+            colour: false,
+            halves: false,
+        };
+        write_message(&mut controller.control_tx, &start)
+            .await
+            .unwrap();
+        let picture = tokio::time::timeout(
+            Duration::from_secs(5),
+            receive_frame(&controller.connection),
+        );
+        assert!(picture.await.unwrap().is_ok());
+
+        let off = Control::SetExtraScreen { on: false };
+        write_message(&mut controller.control_tx, &off)
+            .await
+            .unwrap();
+        let (displays, display) = next_screens(&mut controller).await;
+        assert_eq!((displays.len(), display), (1, None));
+        assert!(!made.load(Ordering::Acquire));
+
+        write_message(&mut controller.control_tx, &on)
+            .await
+            .unwrap();
+        next_screens(&mut controller).await;
+        controller.connection.close(0u32.into(), b"");
+        running.await.unwrap().unwrap();
+        assert!(!made.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn no_extra_screen_without_the_driver_or_for_a_watcher() {
+        for (driver, watch) in [(false, false), (true, true)] {
+            let (mut controller, host, _endpoints) = connected_pair().await;
+            let made = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let platform = Arc::new(FakePlatform {
+                extra: driver.then(|| made.clone()),
+                ..Default::default()
+            });
+            let desk = Desk {
+                watch,
+                ..Default::default()
+            };
+            let running = tokio::spawn(run(host, platform, None, Rights::default(), desk));
+            let first = read_message(&mut controller.control_rx, MAX_CONTROL_LEN).await;
+            assert!(matches!(
+                first,
+                Ok(Control::Displays {
+                    extra_screen: false,
+                    ..
+                })
+            ));
+            let on = Control::SetExtraScreen { on: true };
+            write_message(&mut controller.control_tx, &on)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!made.load(Ordering::Acquire));
+            controller.connection.close(0u32.into(), b"");
+            running.await.unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_new_screen_is_told_by_name_and_size() {
+        let screen = |id, name: &str, width| Display {
+            id,
+            name: name.into(),
+            width,
+            height: 1080,
+            primary: false,
+        };
+        let before = [screen(1, "Dell", 1920)];
+        let now = [screen(1, "ParsecVDA", 1920), screen(2, "Dell", 1920)];
+        assert_eq!(new_display(&before, &now), Some(1));
+        // Two that look alike: no guessing.
+        let twins = [
+            screen(1, "Dell", 1920),
+            screen(2, "A", 1280),
+            screen(3, "B", 1280),
+        ];
+        assert_eq!(new_display(&before, &twins), None);
+        assert_eq!(new_display(&before, &before), None);
     }
 }

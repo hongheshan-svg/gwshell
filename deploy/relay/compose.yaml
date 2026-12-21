@@ -1,0 +1,41 @@
+# One server for both: see README.md. setup.sh writes .env and the two
+# configuration files.
+services:
+  # Gets and renews the certificate, and passes lookups on.
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ['80:80', '443:443']
+    environment:
+      DOMAIN: ${DOMAIN}
+      EMAIL: ${EMAIL}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+
+  relay:
+    build: .
+    restart: unless-stopped
+    command: iroh-relay --config-path /config/relay.toml
+    # Caddy keeps the key readable for root only.
+    user: '0'
+    # 8443: the relay itself. 7842/udp: tells computers how the internet
+    # sees them, which helps them connect directly.
+    ports: ['${RELAY_PORT}:${RELAY_PORT}', '7842:7842/udp']
+    volumes:
+      - ./relay.toml:/config/relay.toml:ro
+      # The certificate Caddy got; read again whenever it changes.
+      - certificates:/certificates:ro
+    depends_on: [caddy]
+
+  lookup:
+    build: .
+    restart: unless-stopped
+    command: iroh-dns-server --config /config/lookup.toml
+    volumes:
+      - ./lookup.toml:/config/lookup.toml:ro
+      - lookup:/data
+
+volumes:
+  certificates:
+  lookup:

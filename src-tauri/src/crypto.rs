@@ -131,6 +131,11 @@ fn classify_stored_key(read: Result<String, keyring::Error>) -> StoredKey {
 }
 
 fn load_or_create_key() -> Option<[u8; 32]> {
+    // Phones have no keyring of this kind: the library would keep the key in
+    // memory only, and what it encrypted could not be read after a restart.
+    if cfg!(mobile) {
+        return None;
+    }
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()?;
 
     match classify_stored_key(entry.get_password()) {

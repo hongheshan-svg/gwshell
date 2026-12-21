@@ -1,5 +1,16 @@
+// A phone only controls others: what hosting needs is built but never used.
+#![cfg_attr(mobile, allow(dead_code, unused_imports))]
+
 mod agent;
+#[cfg(desktop)]
 mod autostart;
+#[cfg(mobile)]
+#[path = "mobile/autostart.rs"]
+mod autostart;
+#[cfg(desktop)]
+mod boss_key;
+#[cfg(mobile)]
+#[path = "mobile/boss_key.rs"]
 mod boss_key;
 mod commands;
 mod crypto;
@@ -7,6 +18,7 @@ pub mod database;
 mod docker;
 mod history;
 mod metrics;
+mod paths;
 mod pty;
 mod remote;
 mod serial;
@@ -15,7 +27,12 @@ mod ssh;
 mod ssh_config;
 mod state;
 mod totp;
+#[cfg(desktop)]
 mod tray;
+#[cfg(mobile)]
+#[path = "mobile/tray.rs"]
+mod tray;
+mod tray_text;
 mod vault;
 mod window;
 
@@ -30,7 +47,9 @@ use state::redacted_sessions_for_frontend;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::Manager;
-use window::{compute_os_info, toggle_quake_window, OS_INFO};
+#[cfg(desktop)]
+use window::toggle_quake_window;
+use window::{compute_os_info, OS_INFO};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -61,17 +80,20 @@ pub fn run() {
         remote: Arc::default(),
     });
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // When a second instance is launched, focus the existing window
             tray::show(app);
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             window::app_ready,
@@ -277,18 +299,23 @@ pub fn run() {
 
             // Create the main window programmatically so we can attach the
             // initialization script (not possible via tauri.conf.json).
+            #[allow(unused_mut)]
             let mut builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
-            .title("GWShell")
-            .inner_size(1280.0, 800.0)
-            .min_inner_size(900.0, 600.0)
-            .center()
-            .resizable(true)
-            .visible(false)
             .initialization_script(&init_script);
+            #[cfg(desktop)]
+            {
+                builder = builder
+                    .title("GWShell")
+                    .inner_size(1280.0, 800.0)
+                    .min_inner_size(900.0, 600.0)
+                    .center()
+                    .resizable(true)
+                    .visible(false);
+            }
 
             #[cfg(target_os = "macos")]
             {
@@ -297,7 +324,7 @@ pub fn run() {
                     .hidden_title(true);
             }
 
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(desktop, not(target_os = "macos")))]
             {
                 // Keep the window opaque on Windows and Linux: `.app-root` fills
                 // the entire viewport with a solid `--bg-shell` background, and
@@ -327,6 +354,7 @@ pub fn run() {
             }
 
             // ---- Quake dropdown console: register global hotkey (opt-in) ----
+            #[cfg(desktop)]
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 

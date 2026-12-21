@@ -1,6 +1,10 @@
+#[cfg(desktop)]
 use crate::state::AppState;
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+#[cfg(desktop)]
+use std::sync::Arc;
+use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 
 pub static OS_INFO: OnceLock<serde_json::Value> = OnceLock::new();
@@ -56,24 +60,35 @@ pub async fn get_os_info() -> serde_json::Value {
 /// the webview finishes parsing HTML/CSS.
 #[tauri::command]
 pub async fn app_ready(window: tauri::WebviewWindow) {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    let first = !STARTED.swap(true, Ordering::Relaxed);
-    // Nobody asked for the window when the system started the app.
-    if first && std::env::args().any(|arg| arg == crate::autostart::ARGUMENT) {
-        // Hosting takes a moment to start.
-        let state = window.state::<Arc<AppState>>().inner().clone();
-        for _ in 0..50 {
-            if state.remote.stays_open() {
-                return crate::tray::hide(window.app_handle()).await;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        let _ = window.show();
-        let _ = window.minimize();
+    #[cfg(desktop)]
+    if started_by_system(&window).await {
         return;
     }
     let _ = window.show();
     let _ = window.set_focus();
+}
+
+/// Nobody asked for the window when the system started the app: it stays
+/// in the tray, or minimized. True if so.
+#[cfg(desktop)]
+async fn started_by_system(window: &tauri::WebviewWindow) -> bool {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let first = !STARTED.swap(true, Ordering::Relaxed);
+    if !first || !std::env::args().any(|arg| arg == crate::autostart::ARGUMENT) {
+        return false;
+    }
+    // Hosting takes a moment to start.
+    let state = window.state::<Arc<AppState>>().inner().clone();
+    for _ in 0..50 {
+        if state.remote.stays_open() {
+            crate::tray::hide(window.app_handle()).await;
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let _ = window.show();
+    let _ = window.minimize();
+    true
 }
 
 #[tauri::command]

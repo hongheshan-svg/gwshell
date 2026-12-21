@@ -4,6 +4,8 @@ pub mod audio;
 mod colour;
 #[cfg(any(test, windows))]
 pub mod dimming;
+#[cfg(windows)]
+mod extra_screen_windows;
 pub mod gamepad;
 #[cfg(any(test, target_os = "linux"))]
 pub mod gamma;
@@ -25,6 +27,8 @@ mod mic_linux;
 mod mic_macos;
 #[cfg(windows)]
 mod mic_windows;
+#[cfg(mobile)]
+mod no_input;
 #[cfg(target_os = "linux")]
 mod pipewire;
 pub mod resolution;
@@ -232,6 +236,14 @@ pub trait Platform: Send + Sync {
     /// Make the virtual microphone and play into it until dropped.
     fn start_mic(&self) -> Result<Box<dyn crate::remote::mic::Speaker>, String> {
         Err("this system has no virtual microphone".into())
+    }
+    /// Whether a screen that is not there can be made.
+    fn extra_screen_support(&self) -> bool {
+        false
+    }
+    /// Make a screen that is not there, until the result is dropped.
+    fn add_extra_screen(&self) -> Result<Box<dyn Send>, String> {
+        Err("no_extra_screen_driver".into())
     }
 }
 

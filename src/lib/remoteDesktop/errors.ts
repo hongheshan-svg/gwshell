@@ -53,6 +53,8 @@ const ERROR_KEYS: Record<string, TranslationKeys> = {
   weak_network: 'remote_weak_network',
   mic_denied: 'remote_mic_denied',
   mic_failed: 'remote_mic_failed',
+  no_extra_screen_driver: 'remote_extra_screen_missing',
+  extra_screen_failed: 'remote_extra_screen_failed',
 };
 
 /** The text for an error or notice of a session. */
