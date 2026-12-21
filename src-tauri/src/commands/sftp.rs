@@ -246,8 +246,7 @@ fn executable_like_extension(file_name: &str) -> Option<String> {
 /// under the user cache dir (not the shared `/tmp`), is `0700` on Unix, and is
 /// wiped at startup (`cleanup_sftp_open_cache`).
 fn sftp_open_cache_dir() -> Result<std::path::PathBuf, String> {
-    let dir = dirs::cache_dir()
-        .or_else(dirs::data_local_dir)
+    let dir = crate::paths::cache_dir()
         .ok_or("Cannot determine cache directory")?
         .join("gwshell")
         .join("sftp-open");
@@ -265,7 +264,7 @@ fn sftp_open_cache_dir() -> Result<std::path::PathBuf, String> {
 /// shared `{temp}/gwshell_sftp` location used before v0.6.1. `remove_dir_all`
 /// does not follow symlinks, so a planted link is unlinked, never traversed.
 pub fn cleanup_sftp_open_cache() {
-    if let Some(cache) = dirs::cache_dir().or_else(dirs::data_local_dir) {
+    if let Some(cache) = crate::paths::cache_dir() {
         let _ = std::fs::remove_dir_all(cache.join("gwshell").join("sftp-open"));
     }
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("gwshell_sftp"));

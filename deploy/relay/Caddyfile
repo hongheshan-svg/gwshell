@@ -1,0 +1,13 @@
+{
+	email {$EMAIL}
+}
+
+{$DOMAIN} {
+	# Device codes are published and looked up here.
+	handle /pkarr* {
+		reverse_proxy lookup:8080
+	}
+	handle {
+		respond "GWShell servers" 200
+	}
+}

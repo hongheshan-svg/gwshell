@@ -16,10 +16,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{
-    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
-};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+#[cfg(desktop)]
+use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[tauri::command]
 pub async fn remote_host_status(state: State<'_, Arc<AppState>>) -> Result<HostStatus, String> {
@@ -576,8 +575,24 @@ pub async fn remote_unlock_forget(
         .map_err(|e| e.to_string())?
 }
 
+/// A phone has one window only.
+#[cfg(mobile)]
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn remote_window_open(
+    _tab_id: String,
+    _display: u32,
+    _mini: bool,
+    _title: String,
+    _aspect: f64,
+    _setup: serde_json::Value,
+) -> Result<(), String> {
+    Err("not on this device".into())
+}
+
 /// Open a window for one display of a session, or the mini window. `setup`
 /// is handed to its page as it is.
+#[cfg(desktop)]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn remote_window_open(

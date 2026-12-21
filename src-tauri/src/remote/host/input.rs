@@ -1,6 +1,8 @@
 //! Mouse and keyboard injection on the controlled host.
 
 use super::keymap::native_code;
+#[cfg(mobile)]
+use super::no_input as enigo;
 use crate::remote::protocol::{Control, MouseButton};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 

@@ -36,6 +36,7 @@ export type RemoteMessage =
   | { t: 'clear_strokes' }
   | { t: 'set_audio'; on: boolean }
   | { t: 'set_mic'; on: boolean }
+  | { t: 'set_extra_screen'; on: boolean }
   | { t: 'ping'; sent_us: number }
   | {
       t: 'start_video';

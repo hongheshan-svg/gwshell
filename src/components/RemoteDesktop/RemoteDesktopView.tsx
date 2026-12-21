@@ -11,6 +11,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  MonitorUp,
   Network,
   PictureInPicture2,
   Power,
@@ -398,6 +399,24 @@ export const RemoteDesktopView: React.FC<{
             }
           >
             {state.micOn ? <Mic size={14} /> : <MicOff size={14} />}
+          </button>
+        )}
+        {state.status === 'connected' && !state.watching && state.remoteWindows && (
+          <button
+            type="button"
+            className={typeof state.extraScreenOn === 'number' ? 'remote-mic-on' : undefined}
+            disabled={!state.extraScreen || state.extraScreenOn === 'busy'}
+            onClick={() => session.setExtraScreen(state.extraScreenOn === null)}
+            aria-pressed={typeof state.extraScreenOn === 'number'}
+            title={
+              !state.extraScreen
+                ? t('remote_extra_screen_missing')
+                : state.extraScreenOn === null
+                  ? t('remote_extra_screen_add')
+                  : t('remote_extra_screen_remove')
+            }
+          >
+            <MonitorUp size={14} />
           </button>
         )}
         <button

@@ -109,6 +109,10 @@ export interface RemoteState {
   micName: string;
   /** Our microphone is played there. Off at the start of every session. */
   micOn: boolean;
+  /** The host can make a screen that is not there, as a second one for us. */
+  extraScreen: boolean;
+  /** The display made so; 'busy' while it comes or goes. */
+  extraScreenOn: number | 'busy' | null;
   /** Displays shown in windows of their own. */
   windows: ViewWindow[];
   /** The host allows terminals and forwarded ports. */
@@ -148,7 +152,9 @@ type HostEvent =
       watching?: boolean;
       mic?: boolean;
       mic_name?: string;
+      extra_screen?: boolean;
     }
+  | { t: 'extra_screen'; displays: RemoteDisplay[]; display: number | null }
   | { t: 'asking' }
   | { t: 'error'; message: string }
   | { t: 'pong'; sent_us: number }
@@ -219,6 +225,8 @@ export class RemoteSession {
     mic: false,
     micName: '',
     micOn: false,
+    extraScreen: false,
+    extraScreenOn: null,
     windows: [],
     locked: false,
     unlocking: null,
@@ -697,6 +705,31 @@ export class RemoteSession {
     this.send({ t: 'set_mic', on: true });
   }
 
+  /** Make a screen on the host to use as a second one, or take it away. */
+  setExtraScreen(on: boolean) {
+    const { extraScreen, extraScreenOn, watching } = this.state;
+    if (!extraScreen || watching || extraScreenOn === 'busy') return;
+    if (on === (extraScreenOn !== null)) return;
+    this.update({ extraScreenOn: 'busy' });
+    this.send({ t: 'set_extra_screen', on });
+  }
+
+  /** The displays after a screen came or went. Their numbers may have moved. */
+  private handleExtraScreen(displays: RemoteDisplay[], made: number | null) {
+    const before = this.shownDisplay();
+    const same = (d: RemoteDisplay) =>
+      d.name === before?.name && d.width === before.width && d.height === before.height;
+    // The new one is shown; when it goes, the one shown before it.
+    const shown = made ?? displays.find(same)?.id ?? displays.find((d) => d.primary)?.id;
+    // Windows of their own would show whatever has their number now.
+    this.closeWindows(false);
+    this.update({ displays, modes: {}, extraScreenOn: made });
+    const prefs = { ...this.state.prefs, display: shown ?? this.state.prefs.display };
+    // Not kept for the next session, where the screen is gone.
+    this.update({ prefs });
+    this.startVideo();
+  }
+
   async screenshot() {
     try {
       const path = await saveScreenshot(this.picture.canvas, this.state.peerName);
@@ -936,6 +969,9 @@ export class RemoteSession {
         micName: event.mic_name ?? '',
         // Each session, and each new connection, starts with it off.
         micOn: false,
+        extraScreen: event.extra_screen === true,
+        // The host takes it away with the connection.
+        extraScreenOn: null,
         // Only now has a reconnection really worked.
         retry: 0,
       });
@@ -958,6 +994,8 @@ export class RemoteSession {
       void this.handleLocked(event.on);
     } else if (event.t === 'silence') {
       this.update({ silent: event.on });
+    } else if (event.t === 'extra_screen') {
+      this.handleExtraScreen(event.displays, event.display);
     } else if (event.t === 'mic') {
       // The host also ends it by itself.
       if (!event.on) this.microphone.stop();
@@ -984,6 +1022,8 @@ export class RemoteSession {
       if (event.message.startsWith('power_failed')) this.restarting = false;
       // It was unlocked in the meantime, so there is nothing to report.
       if (event.message === 'not_locked') return;
+      // Whatever was there is gone with a failure.
+      if (event.message.includes('extra_screen')) this.update({ extraScreenOn: null });
       this.reason = event.message;
       this.update({ notice: event.message });
     } else if (event.t === 'pong') {

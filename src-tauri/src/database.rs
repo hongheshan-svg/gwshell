@@ -84,7 +84,7 @@ impl Database {
     }
 
     fn db_path() -> Option<PathBuf> {
-        dirs::data_local_dir().map(|d| d.join("gwshell").join("gwshell.db"))
+        crate::paths::data_local_dir().map(|d| d.join("gwshell").join("gwshell.db"))
     }
 
     /// Bootstrap a pre-refinery (v0.5.5) database into the refinery world.

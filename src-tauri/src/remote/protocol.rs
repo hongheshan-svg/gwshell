@@ -213,6 +213,11 @@ pub enum Control {
     SetMic {
         on: bool,
     },
+    /// Give the host a screen that is not there, to show here as another
+    /// one; or take it away. Only asked for after the host announced it.
+    SetExtraScreen {
+        on: bool,
+    },
     /// Position as a fraction of the display, so scaling never matters.
     MouseMove {
         #[serde(default)]
@@ -322,6 +327,15 @@ pub enum Control {
         /// What programs there pick as their microphone, when `mic` is set.
         #[serde(default)]
         mic_name: String,
+        /// A screen that is not there can be made (`SetExtraScreen`).
+        #[serde(default)]
+        extra_screen: bool,
+    },
+    /// The displays after a screen was made or taken away; `display` is the
+    /// one made, while there is one.
+    ExtraScreen {
+        displays: Vec<Display>,
+        display: Option<u32>,
     },
     /// Whether the controller's microphone is played on the host now. The
     /// host ends it without being asked too, and says so with this.

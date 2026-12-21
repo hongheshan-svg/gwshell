@@ -49,6 +49,7 @@
 | **Remote desktop** | Be controlled             | Off by default, with permanent or one-time passwords; Windows, macOS and Linux (X11; Wayland experimental) |
 | **Remote desktop** | My devices                | Pair your own computers once, then they control each other without a password                              |
 | **Remote desktop** | Unattended access         | Optional Windows service that also reaches the sign-in screen                                              |
+| **Remote desktop** | Own servers               | Run the relay and lookup servers yourself, e.g. in China: see `deploy/relay/README.md`                     |
 | **UI**             | Dark / Light theme        | System-aware theme with manual toggle                                                                      |
 | **UI**             | i18n (English, 中文)      | Full bilingual interface                                                                                   |
 | **UI**             | Collapsible sidebar       | Drag-free sidebar with icon navigation                                                                     |

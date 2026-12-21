@@ -19,12 +19,9 @@
     "core:window:allow-hide",
     "core:window:allow-set-focus",
     "core:window:allow-set-cursor-grab",
-    "updater:allow-check",
-    "updater:allow-download-and-install",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text",
     "process:allow-exit",
-    "process:allow-restart",
-    "global-shortcut:default"
+    "process:allow-restart"
   ]
 }
